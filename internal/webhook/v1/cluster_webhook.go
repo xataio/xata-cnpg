@@ -219,6 +219,7 @@ func (v *ClusterCustomValidator) validate(r *apiv1.Cluster) (allErrs field.Error
 		v.validateResources,
 		v.validateHibernationAnnotation,
 		v.validatePodPatchAnnotation,
+		v.validateAppArmorAnnotations,
 		v.validatePromotionToken,
 		v.validatePluginConfiguration,
 		v.validateLivenessPingerProbe,

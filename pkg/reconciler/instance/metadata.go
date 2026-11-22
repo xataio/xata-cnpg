@@ -94,8 +94,7 @@ func updateClusterAnnotations(
 	// if all the required annotations are already set and with the correct value,
 	// we are done
 	if utils.IsAnnotationSubset(instance.Annotations, cluster.Annotations, cluster.GetFixedInheritedAnnotations(),
-		configuration.Current) &&
-		utils.IsAnnotationAppArmorPresentInObject(&instance.ObjectMeta, &instance.Spec, cluster.Annotations) {
+		configuration.Current) {
 		// let's create a copy of the pod Annotations without the PodSpec, otherwise
 		// the debug log will get clogged
 		podAnnotations := make(map[string]string, len(instance.Annotations))
@@ -118,9 +117,6 @@ func updateClusterAnnotations(
 	contextLogger.Info("Updating cluster annotations on pod", "pod", instance.Name)
 	utils.InheritAnnotations(&instance.ObjectMeta, cluster.Annotations,
 		cluster.GetFixedInheritedAnnotations(), configuration.Current)
-	if utils.IsAnnotationAppArmorPresent(&instance.Spec, cluster.Annotations) {
-		utils.AnnotateAppArmor(&instance.ObjectMeta, &instance.Spec, cluster.Annotations)
-	}
 
 	return true
 }

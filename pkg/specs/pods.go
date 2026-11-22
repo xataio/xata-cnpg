@@ -577,9 +577,7 @@ func buildInstance(
 		pod.Spec.Subdomain = cluster.GetServiceAnyName()
 	}
 
-	if utils.IsAnnotationAppArmorPresent(&pod.Spec, cluster.Annotations) {
-		utils.AnnotateAppArmor(&pod.ObjectMeta, &pod.Spec, cluster.Annotations)
-	}
+	utils.SetAppArmorProfiles(&pod.ObjectMeta, &pod.Spec, cluster.Annotations)
 
 	if jsonPatch := cluster.Annotations[utils.PodPatchAnnotationName]; jsonPatch != "" {
 		serializedObject, err := json.Marshal(pod)

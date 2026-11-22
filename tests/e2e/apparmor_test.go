@@ -22,8 +22,9 @@ package e2e
 import (
 	"fmt"
 
+	corev1 "k8s.io/api/core/v1"
+
 	"github.com/xataio/xata-cnpg/pkg/specs"
-	pkgutils "github.com/xataio/xata-cnpg/pkg/utils"
 	"github.com/xataio/xata-cnpg/tests"
 	"github.com/xataio/xata-cnpg/tests/utils/clusterutils"
 
@@ -57,15 +58,19 @@ var _ = Describe("AppArmor support", Serial, Label(tests.LabelNoOpenshift, tests
 
 		AssertCreateCluster(namespace, clusterName, clusterAppArmorFile, env)
 
-		By("verifying AppArmor annotations on cluster and pods", func() {
-			// Gathers the pod list using annotations
+		By("verifying the AppArmor profile of the postgres container", func() {
 			podList, _ := clusterutils.ListPods(env.Ctx, env.Client, namespace, clusterName)
 			for _, pod := range podList.Items {
-				annotation := pod.Annotations[pkgutils.AppArmorAnnotationPrefix+"/"+specs.PostgresContainerName]
-				Expect(annotation).ShouldNot(BeEmpty(),
-					fmt.Sprintf("annotation for apparmor is not on pod %v", specs.PostgresContainerName))
-				Expect(annotation).Should(BeEquivalentTo("runtime/default"),
-					fmt.Sprintf("annotation value is not set on pod %v", specs.PostgresContainerName))
+				for _, container := range pod.Spec.Containers {
+					if container.Name != specs.PostgresContainerName {
+						continue
+					}
+					Expect(container.SecurityContext).ToNot(BeNil())
+					Expect(container.SecurityContext.AppArmorProfile).ToNot(BeNil(),
+						fmt.Sprintf("no AppArmor profile on pod %v", pod.Name))
+					Expect(container.SecurityContext.AppArmorProfile.Type).
+						To(Equal(corev1.AppArmorProfileTypeRuntimeDefault))
+				}
 			}
 		})
 	})

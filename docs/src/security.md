@@ -479,10 +479,25 @@ Context Constraints that are already defined.
 
 ### Restricting Pod access using AppArmor
 
-You can assign an
+To assign an
 [AppArmor](https://kubernetes.io/docs/tutorials/security/apparmor/) profile to
-the `postgres`, `initdb`, `join`, `full-recovery` and `bootstrap-controller` containers inside every `Cluster` pod through the
-`container.apparmor.security.beta.kubernetes.io` annotation.
+a container, add the
+`container.apparmor.security.beta.kubernetes.io/<container>` annotation to the
+`Cluster`. The value is `runtime/default`, `unconfined` or
+`localhost/<profile>`.
+
+The operator sets `securityContext.appArmorProfile` on that container in the
+instance pods and in the Job pods. It does not copy the annotation to the
+pods.
+
+| Pod | Containers |
+|---|---|
+| Instance | `postgres`, `bootstrap-controller` |
+| Job | `initdb`, `import`, `join`, `pgbasebackup`, `full-recovery`, `snapshot-recovery` or `major-upgrade`, and `bootstrap-controller` |
+| Major upgrade Job | also `prepare` |
+
+A container without an annotation runs with the default profile of the
+container runtime.
 
 !!! Seealso "Example of cluster annotations"
 ```
@@ -499,21 +514,16 @@ the `postgres`, `initdb`, `join`, `full-recovery` and `bootstrap-controller` con
     Using this kind of annotations can result in your cluster to stop working.
     If this is the case, the annotation can be safely removed from the `Cluster`.
 
+The profile is part of the pod specification. When you add, change or remove
+an annotation, the operator rolls out new instance pods, as it does for any
+other pod specification change. There is no rollout if the `Cluster` has the
+`cnpg.io/reconcilePodSpec: disabled` annotation, or for a pod without the
+`cnpg.io/podSpec` annotation.
+
 The AppArmor configuration must be at Kubernetes node level, meaning that the
-underlying operating system must have this option enable and properly
-configured.
-
-In case this is not the situation, and the annotations were added at the
-`Cluster` creation time, pods will not be created. On the other hand, if you
-add the annotations after the `Cluster` was created the pods in the cluster will
-be unable to start and you will get an error like this:
-
-```
-metadata.annotations[container.apparmor.security.beta.kubernetes.io/postgres]: Forbidden: may not add AppArmor annotations]
-```
-
-In such cases, please refer to your Kubernetes administrators and ask for the
-proper AppArmor profile to use.
+underlying operating system must have this option enabled and properly
+configured. A container does not start if its `localhost` profile is not
+loaded on the node.
 
 ### Network Policies
 

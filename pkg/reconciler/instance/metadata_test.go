@@ -443,30 +443,6 @@ var _ = Describe("object metadata test", func() {
 				Expect(pod.Annotations[utils.OperatorVersionAnnotationName]).To(Equal(versions.Version))
 			})
 
-			It("Should correctly add AppArmor annotations if present in the cluster's annotations", func() {
-				const (
-					key   = utils.AppArmorAnnotationPrefix + "/postgres"
-					value = "runtime/default"
-				)
-
-				pod := &corev1.Pod{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: "pod1",
-					},
-					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "postgres"}}},
-				}
-
-				cluster := &apiv1.Cluster{
-					ObjectMeta: metav1.ObjectMeta{
-						Annotations: map[string]string{key: value},
-					},
-				}
-
-				updated := updateClusterAnnotations(context.Background(), cluster, pod)
-				Expect(updated).To(BeTrue())
-				Expect(pod.Annotations[key]).To(Equal(value))
-			})
-
 			It("Should correctly handle the case of no fixed inherited annotations from the cluster", func() {
 				pod := &corev1.Pod{
 					ObjectMeta: metav1.ObjectMeta{

@@ -80,6 +80,7 @@ func createMajorUpgradeJobDefinition(cluster *apiv1.Cluster, nodeSerial int) *ba
 	}
 	job := specs.CreatePrimaryJob(*cluster, nodeSerial, jobMajorUpgrade, majorUpgradeCommand)
 	job.Spec.Template.Spec.InitContainers = append(job.Spec.Template.Spec.InitContainers, oldVersionInitContainer)
+	utils.SetAppArmorProfiles(&job.Spec.Template.ObjectMeta, &job.Spec.Template.Spec, cluster.Annotations)
 
 	return job
 }

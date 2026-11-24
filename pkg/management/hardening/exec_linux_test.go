@@ -51,6 +51,29 @@ var probes = map[string]func() string{
 		}
 		return strings.TrimSpace(string(data))
 	},
+	"mdwe": func() string { return prctlInt(unix.PR_GET_MDWE) },
+	"mmap_wx": func() string {
+		return mmapResult(unix.PROT_WRITE|unix.PROT_EXEC, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
+	},
+	"mprotect_x": func() string {
+		mem, err := unix.Mmap(-1, 0, pageSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
+		if err != nil {
+			return errName(err)
+		}
+		defer func() { _ = unix.Munmap(mem) }()
+		return errName(unix.Mprotect(mem, unix.PROT_READ|unix.PROT_EXEC))
+	},
+}
+
+const pageSize = 4096
+
+// mmapResult maps anonymous memory and returns the result.
+func mmapResult(prot, flags int) string {
+	mem, err := unix.Mmap(-1, 0, pageSize, prot, flags)
+	if err == nil {
+		_ = unix.Munmap(mem)
+	}
+	return errName(err)
 }
 
 func TestHelperProcess(*testing.T) {
@@ -147,7 +170,9 @@ func expect(t *testing.T, results, want map[string]string) {
 }
 
 func TestExecWithoutFeatures(t *testing.T) {
-	expect(t, runHelper(t, nil, ""), map[string]string{"no_new_privs": "0"})
+	expect(t, runHelper(t, nil, ""), map[string]string{
+		"no_new_privs": "0", "mmap_wx": "ok", "mprotect_x": "ok",
+	})
 }
 
 func TestExecCoredumpFilter(t *testing.T) {
@@ -157,5 +182,15 @@ func TestExecCoredumpFilter(t *testing.T) {
 func TestProtectManager(t *testing.T) {
 	expect(t, startHelper(t, helperEnv+"=manager"), map[string]string{
 		"protect": "ok", "dumpable": "0", "manager_dumpable": "false",
+	})
+}
+
+// The probes run after execve, so the restriction survives it.
+func TestExecMDWE(t *testing.T) {
+	expect(t, runHelper(t, Features{MDWE}, "", "EINVAL"), map[string]string{
+		"mdwe":         strconv.Itoa(unix.PR_MDWE_REFUSE_EXEC_GAIN),
+		"mmap_wx":      "EACCES",
+		"mprotect_x":   "EACCES",
+		"no_new_privs": "0",
 	})
 }

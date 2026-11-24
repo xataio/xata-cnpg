@@ -754,9 +754,9 @@ func (instance *Instance) Run() (*execlog.StreamingCmd, error) {
 		return nil, fmt.Errorf("while creating socket directory: %w", err)
 	}
 
-	options := []string{
+	options := append([]string{
 		"-D", instance.PgData,
-	}
+	}, instance.HardeningFeatures.PostgresOptions()...)
 
 	// We need to make sure that the permissions are the right ones
 	// in some systems they may be messed up even if we fix them before

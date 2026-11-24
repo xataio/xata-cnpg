@@ -29,6 +29,7 @@ import (
 	"strings"
 	"testing"
 
+	seccomp "github.com/elastic/go-seccomp-bpf"
 	"golang.org/x/sys/unix"
 )
 
@@ -63,6 +64,15 @@ var probes = map[string]func() string{
 		defer func() { _ = unix.Munmap(mem) }()
 		return errName(unix.Mprotect(mem, unix.PROT_READ|unix.PROT_EXEC))
 	},
+	"memfd_create": func() string {
+		fd, err := unix.MemfdCreate("probe", 0)
+		if err == nil {
+			_ = unix.Close(fd)
+		}
+		return errName(err)
+	},
+	"socket_packet": func() string { return socketResult(unix.AF_PACKET, unix.SOCK_RAW) },
+	"socket_inet":   func() string { return socketResult(unix.AF_INET, unix.SOCK_STREAM) },
 }
 
 const pageSize = 4096
@@ -159,6 +169,15 @@ func prctlInt(option int) string {
 	return strconv.Itoa(value)
 }
 
+// socketResult creates a socket and returns the result.
+func socketResult(family, typ int) string {
+	fd, err := unix.Socket(family, typ, 0)
+	if err == nil {
+		_ = unix.Close(fd)
+	}
+	return errName(err)
+}
+
 // expect checks the results of the probes in want.
 func expect(t *testing.T, results, want map[string]string) {
 	t.Helper()
@@ -193,4 +212,37 @@ func TestExecMDWE(t *testing.T) {
 		"mprotect_x":   "EACCES",
 		"no_new_privs": "0",
 	})
+}
+
+// seccompProbes are the probes that the seccomp policy denies.
+var seccompProbes = []string{"memfd_create", "socket_packet"}
+
+// runSeccompHelper runs the probes with a seccomp feature. It skips the test
+// when the kernel or the sandbox does not permit a seccomp filter.
+func runSeccompHelper(t *testing.T, feature Feature) map[string]string {
+	t.Helper()
+	if !seccomp.Supported() {
+		t.Skip("the kernel does not support seccomp filters")
+	}
+	return runHelper(t, Features{feature}, "", "EACCES", "EINVAL", "EPERM", "ENOSYS")
+}
+
+func TestExecSeccomp(t *testing.T) {
+	results := runSeccompHelper(t, Seccomp)
+	want := map[string]string{"no_new_privs": "1", "socket_inet": "ok"}
+	for _, name := range seccompProbes {
+		want[name] = "EPERM"
+	}
+	expect(t, results, want)
+}
+
+// In log mode the denied calls give the same results as without a filter.
+func TestExecSeccompLog(t *testing.T) {
+	results := runSeccompHelper(t, SeccompLog)
+	baseline := runHelper(t, nil, "")
+	want := map[string]string{"no_new_privs": "1", "socket_inet": "ok"}
+	for _, name := range seccompProbes {
+		want[name] = baseline[name]
+	}
+	expect(t, results, want)
 }

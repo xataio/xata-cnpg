@@ -395,6 +395,12 @@ securityContext:
     type: RuntimeDefault
 ```
 
+In addition to the seccomp profile of the container, CloudNativePG can apply
+opt-in kernel restrictions to the instance manager and to the PostgreSQL
+process tree: a system call deny-list that stacks on the runtime profile,
+memory-deny-write-execute, and protection of the instance manager process.
+See [Instance hardening](instance_hardening.md).
+
 #### Customizing Security Contexts
 
 CloudNativePG provides fine-grained control over security contexts for both

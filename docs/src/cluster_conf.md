@@ -143,8 +143,13 @@ The operator doesn't allow setting the following environment variables:
 
 - `POD_NAME`
 - `NAMESPACE`
+- Any environment variable whose name starts with `CNPG_`
 - Any environment variable whose name starts with `PG` (except those that start
   with `PGBACKREST_`)
+
+These rules apply to the `env` stanza. A ConfigMap or secret referenced by
+`envFrom` can set `CNPG_INSTANCE_HARDENING`, which enables
+[instance hardening](instance_hardening.md).
 
 Any change in the `env` or in the `envFrom` section triggers a rolling
 update of the PostgreSQL pods.

@@ -22,6 +22,9 @@ main container, which in turn runs the PostgreSQL instance. During the lifetime
 of the Pod, the instance manager acts as a backend to handle the
 [startup, liveness and readiness probes](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#container-probes).
 
+The instance manager can also apply opt-in kernel restrictions to itself and to
+the PostgreSQL process tree. See [Instance hardening](instance_hardening.md).
+
 ## Startup Probe
 
 The startup probe ensures that a PostgreSQL instance, whether a primary or

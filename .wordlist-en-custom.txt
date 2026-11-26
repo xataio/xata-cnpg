@@ -1,3 +1,4 @@
+ABI
 AES
 API's
 APIs
@@ -229,6 +230,7 @@ IsolationCheckConfiguration
 Isovalent
 Istio
 Istio's
+JIT
 JSON
 JefeDavis
 Jihyuk
@@ -250,6 +252,7 @@ LDAPScheme
 LF
 LFX
 LLC
+LLVM
 LPV
 LSN
 LTS
@@ -266,6 +269,7 @@ LivenessProbeTimeout
 LoadBalancer
 LocalObjectReference
 MAPPEDMETRIC
+MDWE
 MVCC
 ManagedConfiguration
 ManagedRoles
@@ -281,6 +285,7 @@ MinIO
 Minikube
 MonitoringConfiguration
 MultiNamespace
+Multipath
 NFS
 NGINX
 NOBYPASSRLS
@@ -1166,6 +1171,7 @@ persistentVolumeClaims
 persistentvolumeclaim
 persistentvolumeclaims
 pgAdmin
+pgBackRest
 pgBouncer
 pgBouncerIntegration
 pgBouncerSecrets
@@ -1336,6 +1342,7 @@ schemas
 sdk
 searchAttribute
 searchFilter
+seccomp
 seccompProfile
 secretAccessKey
 secretKeyRef

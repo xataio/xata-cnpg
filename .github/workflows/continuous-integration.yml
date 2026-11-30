@@ -57,7 +57,8 @@ env:
   REGISTRY_USER: ${{ github.actor }}
   REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
   SIGN_IMAGES: "true"
-  OPERATOR_MANIFEST_PATH: "dist/operator-manifest.yaml"
+  # Absolute: the Makefile recipe changes directory before writing it
+  OPERATOR_MANIFEST_PATH: "${{ github.workspace }}/dist/operator-manifest.yaml"
 
 defaults:
   run:
@@ -193,11 +194,12 @@ jobs:
         with:
           version: ${{ env.GOLANGCI_LINT_VERSION }}
 
+      # Reuse the binary installed by the previous step: installing it again
+      # overwrites a file that can still be busy ("Text file busy")
       - name: Run golangci-lint (tests module)
-        uses: golangci/golangci-lint-action@82606bf257cbaff209d206a39f5134f0cfbfd2ee # v9
-        with:
-          version: ${{ env.GOLANGCI_LINT_VERSION }}
-          working-directory: tests
+        working-directory: tests
+        run: |
+          "${HOME}/golangci-lint-${GOLANGCI_LINT_VERSION#v}-linux-amd64/golangci-lint" run
 
       - name: Check go mod tidy has no pending changes
         run: |

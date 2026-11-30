@@ -1399,12 +1399,13 @@ func inheritJobMetadata(cluster *apiv1.Cluster, job *batchv1.Job) {
 		cluster.GetFixedInheritedLabels(), configuration.Current)
 }
 
-// getOriginBackup gets the backup that is used to bootstrap a new PostgreSQL cluster
 // getOriginBackup gets the backup that is used to bootstrap the cluster
 func (r *ClusterReconciler) getOriginBackup(ctx context.Context, cluster *apiv1.Cluster) (*apiv1.Backup, error) {
 	return getOriginBackup(ctx, r.Client, r.Recorder, cluster)
 }
 
+// getOriginBackup gets the backup that is used to bootstrap a new PostgreSQL
+// cluster. It is a free function because the backup controller also needs it.
 func getOriginBackup(
 	ctx context.Context,
 	cli client.Client,

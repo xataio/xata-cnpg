@@ -20,12 +20,16 @@ SPDX-License-Identifier: Apache-2.0
 package controller
 
 import (
+	"fmt"
+	"sort"
 	"time"
 
 	cnpgTypes "github.com/cloudnative-pg/machinery/pkg/types"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	apiv1 "github.com/xataio/xata-cnpg/api/v1"
@@ -33,10 +37,99 @@ import (
 	"github.com/xataio/xata-cnpg/pkg/postgres"
 	"github.com/xataio/xata-cnpg/pkg/reconciler/persistentvolumeclaim"
 	"github.com/xataio/xata-cnpg/pkg/specs"
+	"github.com/xataio/xata-cnpg/pkg/utils"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
+
+var _ = Describe("ensureInstancesAreCreated recovers a lost first-primary bootstrap Job (#11036)", func() {
+	var env *testingEnvironment
+	var namespace string
+
+	BeforeEach(func() {
+		env = buildTestEnvironment()
+		namespace = newFakeNamespace(env.client)
+	})
+
+	It("recreates the initdb Job reusing serial 1 when the primary PVC is stuck initializing", func(ctx SpecContext) {
+		cluster := newFakeCNPGCluster(env.client, namespace, func(c *apiv1.Cluster) {
+			c.Spec.Instances = 1
+		})
+
+		// The first-primary bootstrap created the data PVC for serial 1 and patched
+		// the cluster status (TargetPrimary set, Instances flipped to 1) but lost the
+		// optimistic lock before creating the initdb Job: no Pod and no Job exist.
+		primaryName := specs.GetInstanceName(cluster.Name, 1)
+		cluster.Status.Instances = 1
+		cluster.Status.ReadyInstances = 0
+		cluster.Status.InstanceNames = []string{primaryName}
+		cluster.Status.TargetPrimary = primaryName
+		cluster.Status.DanglingPVC = []string{primaryName}
+
+		pvcGroup := newFakePVC(env.client, cluster, 1, persistentvolumeclaim.StatusInitializing)
+
+		resources := &managedResources{
+			pvcs: corev1.PersistentVolumeClaimList{Items: pvcGroup},
+		}
+		statusList := postgres.PostgresqlStatusList{}
+
+		res, err := env.clusterReconciler.ensureInstancesAreCreated(ctx, cluster, resources, statusList)
+		Expect(err).To(MatchError(ErrNextLoop))
+		Expect(res.RequeueAfter).To(Equal(time.Second))
+
+		var jobs batchv1.JobList
+		Expect(env.client.List(ctx, &jobs)).To(Succeed())
+		Expect(jobs.Items).To(HaveLen(1), "the bootstrap Job for serial 1 should have been recreated")
+		Expect(jobs.Items[0].Labels[utils.InstanceNameLabelName]).To(Equal(primaryName))
+
+		// No serial-2 instance or PVC must be created: the existing serial must be reused.
+		var pvcs corev1.PersistentVolumeClaimList
+		Expect(env.client.List(ctx, &pvcs)).To(Succeed())
+		for _, pvc := range pvcs.Items {
+			serial, serr := specs.GetNodeSerial(pvc.ObjectMeta)
+			Expect(serr).ToNot(HaveOccurred())
+			Expect(serial).To(Equal(1), "no PVC for a different serial should have been created")
+		}
+
+		var pods corev1.PodList
+		Expect(env.client.List(ctx, &pods)).To(Succeed())
+		Expect(pods.Items).To(BeEmpty(), "no Pod should be created while the PVC is still initializing")
+	})
+
+	It("waits instead of recreating the init Job when one already exists", func(ctx SpecContext) {
+		cluster := newFakeCNPGCluster(env.client, namespace, func(c *apiv1.Cluster) {
+			c.Spec.Instances = 1
+		})
+
+		primaryName := specs.GetInstanceName(cluster.Name, 1)
+		cluster.Status.Instances = 1
+		cluster.Status.ReadyInstances = 0
+		cluster.Status.InstanceNames = []string{primaryName}
+		cluster.Status.TargetPrimary = primaryName
+		cluster.Status.DanglingPVC = []string{primaryName}
+
+		// The initializing PVC already has its bootstrap Job: the recovery path
+		// must defer to the regular wait, not create a second Job.
+		pvcGroup := newFakePVC(env.client, cluster, 1, persistentvolumeclaim.StatusInitializing)
+		existingJob := specs.CreatePrimaryJobViaInitdb(*cluster, 1)
+		cluster.SetInheritedDataAndOwnership(&existingJob.ObjectMeta)
+
+		resources := &managedResources{
+			pvcs: corev1.PersistentVolumeClaimList{Items: pvcGroup},
+			jobs: batchv1.JobList{Items: []batchv1.Job{*existingJob}},
+		}
+		statusList := postgres.PostgresqlStatusList{}
+
+		res, err := env.clusterReconciler.ensureInstancesAreCreated(ctx, cluster, resources, statusList)
+		Expect(err).To(MatchError(ErrNextLoop))
+		Expect(res.RequeueAfter).To(Equal(time.Second))
+
+		var jobs batchv1.JobList
+		Expect(env.client.List(ctx, &jobs)).To(Succeed())
+		Expect(jobs.Items).To(BeEmpty(), "the pre-existing Job lives only in resources, none should be created")
+	})
+})
 
 var _ = Describe("Filtering cluster", func() {
 	metrics := make(map[string]string, 1)
@@ -366,4 +459,334 @@ var _ = Describe("isNodeUnschedulableOrBeingDrained", func() {
 		Entry("node is tainted", nodeTainted, true),
 		Entry("node has an unknown taint", nodeWithUnknownTaint, false),
 	)
+})
+
+var _ = Describe("evaluatePodReadinessGuards", func() {
+	const (
+		primaryName    = "cluster-1"
+		replicaName    = "cluster-2"
+		newPrimaryName = "cluster-3"
+	)
+
+	var (
+		env     *testingEnvironment
+		cluster *apiv1.Cluster
+	)
+
+	BeforeEach(func() {
+		env = buildTestEnvironment()
+		namespace := newFakeNamespace(env.client)
+		cluster = newFakeCNPGCluster(env.client, namespace)
+	})
+
+	errStatusFailing := fmt.Errorf("status endpoint failing")
+
+	readyReportingReplica := postgres.PostgresqlStatus{
+		Pod:        &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: replicaName}},
+		IsPodReady: true,
+	}
+	readyReportingPrimary := postgres.PostgresqlStatus{
+		Pod:        &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: primaryName}},
+		IsPodReady: true,
+	}
+	readyErroringPrimary := postgres.PostgresqlStatus{
+		Pod:        &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: primaryName}},
+		IsPodReady: true,
+		Error:      errStatusFailing,
+	}
+	unreadyErroringPrimary := postgres.PostgresqlStatus{
+		Pod:        &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: primaryName}},
+		IsPodReady: false,
+		Error:      errStatusFailing,
+	}
+	readyErroringReplica := postgres.PostgresqlStatus{
+		Pod:        &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: replicaName}},
+		IsPodReady: true,
+		Error:      errStatusFailing,
+	}
+	// kubeletStaleReporting is the "kubelet has not refreshed the probe yet"
+	// shape: instance manager reports success (Error==nil, so HasHTTPStatus
+	// returns true) but the pod is not yet Ready from the kubelet.
+	kubeletStaleReporting := postgres.PostgresqlStatus{
+		Pod:        &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: primaryName}},
+		IsPodReady: false,
+	}
+
+	// DescribeTable entries assert state (requeue vs. proceed) only. They also
+	// regression-lock event absence: none of these scenarios should emit an
+	// event. Event-emission assertions live in separate It blocks below — that
+	// is why the "transient /pg/status failure" case (which fires + emits)
+	// lives there rather than here.
+	DescribeTable(
+		"guards behaviour",
+		func(ctx SpecContext, currentPrimary, targetPrimary string, items []postgres.PostgresqlStatus, requeue bool) {
+			cluster.Status.CurrentPrimary = currentPrimary
+			cluster.Status.TargetPrimary = targetPrimary
+
+			result := env.clusterReconciler.evaluatePodReadinessGuards(
+				ctx, cluster, postgres.PostgresqlStatusList{Items: items},
+			)
+
+			if requeue {
+				Expect(result.RequeueAfter).To(Equal(10 * time.Second))
+			} else {
+				Expect(result.IsZero()).To(BeTrue())
+			}
+
+			fakeRecorder, ok := env.clusterReconciler.Recorder.(*record.FakeRecorder)
+			Expect(ok).To(BeTrue())
+			Expect(fakeRecorder.Events).ShouldNot(Receive(),
+				"DescribeTable entries must not emit events; if a new branch needs one, add a dedicated It")
+		},
+		Entry("happy path: primary Ready and reporting, no guard fires",
+			primaryName, primaryName,
+			[]postgres.PostgresqlStatus{readyReportingPrimary, readyReportingReplica}, false),
+		Entry("kubelet has not refreshed the readiness probe yet",
+			primaryName, primaryName,
+			[]postgres.PostgresqlStatus{kubeletStaleReporting, readyReportingReplica}, true),
+		Entry("guard is scoped to steady-state (CurrentPrimary == TargetPrimary)",
+			primaryName, newPrimaryName,
+			[]postgres.PostgresqlStatus{readyReportingReplica, readyErroringPrimary}, false),
+		Entry("bootstrap: no primary elected yet",
+			"", "",
+			[]postgres.PostgresqlStatus{}, false),
+		Entry("primary absent from status list (defensive)",
+			primaryName, primaryName,
+			[]postgres.PostgresqlStatus{readyReportingReplica}, false),
+		Entry("current primary set but target primary cleared: guard does not fire",
+			primaryName, "",
+			[]postgres.PostgresqlStatus{readyReportingPrimary, readyErroringReplica}, false),
+		Entry("erroring replica with reporting primary does not fire the guard",
+			primaryName, primaryName,
+			[]postgres.PostgresqlStatus{readyReportingPrimary, readyErroringReplica}, false),
+		Entry("primary unready and not reporting (genuine failover case)",
+			primaryName, primaryName,
+			[]postgres.PostgresqlStatus{readyReportingReplica, unreadyErroringPrimary}, false),
+		Entry("empty status list",
+			primaryName, primaryName,
+			[]postgres.PostgresqlStatus{}, false),
+	)
+
+	It("fires after the production sort pushes the erroring primary to the tail", func(ctx SpecContext) {
+		// Build the list in "primary first" order as the instance manager
+		// would populate it, then rely on PostgresqlStatusList.Less to push
+		// the erroring primary to the tail. This locks the guard's
+		// rationale against a regression in the sort.
+		statusList := postgres.PostgresqlStatusList{
+			Items: []postgres.PostgresqlStatus{
+				{
+					Pod:        &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: primaryName}},
+					IsPodReady: true,
+					Error:      errStatusFailing,
+				},
+				{
+					Pod:        &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: replicaName}},
+					IsPodReady: true,
+				},
+			},
+		}
+		sort.Sort(&statusList)
+		Expect(statusList.Items[0].Pod.Name).To(Equal(replicaName),
+			"sort must push the erroring primary to the tail")
+
+		cluster.Status.CurrentPrimary = primaryName
+		cluster.Status.TargetPrimary = primaryName
+
+		result := env.clusterReconciler.evaluatePodReadinessGuards(ctx, cluster, statusList)
+		Expect(result.RequeueAfter).To(Equal(10 * time.Second))
+	})
+
+	It("emits a Warning event when the primary is Ready but /pg/status is failing", func(ctx SpecContext) {
+		cluster.Status.CurrentPrimary = primaryName
+		cluster.Status.TargetPrimary = primaryName
+
+		result := env.clusterReconciler.evaluatePodReadinessGuards(
+			ctx, cluster,
+			postgres.PostgresqlStatusList{Items: []postgres.PostgresqlStatus{
+				readyReportingReplica, readyErroringPrimary,
+			}},
+		)
+		Expect(result.RequeueAfter).To(Equal(10 * time.Second))
+
+		fakeRecorder, ok := env.clusterReconciler.Recorder.(*record.FakeRecorder)
+		Expect(ok).To(BeTrue(), "test environment must wire a FakeRecorder")
+
+		var recorded string
+		Eventually(fakeRecorder.Events, "1s").Should(Receive(&recorded))
+		Expect(recorded).To(HavePrefix("Warning PrimaryStatusCheckFailed"))
+		Expect(recorded).To(ContainSubstring(primaryName))
+		Expect(recorded).To(ContainSubstring("See operator logs"))
+	})
+
+	It("does not emit an event on the kubelet-stale branch", func(ctx SpecContext) {
+		cluster.Status.CurrentPrimary = primaryName
+		cluster.Status.TargetPrimary = primaryName
+
+		result := env.clusterReconciler.evaluatePodReadinessGuards(
+			ctx, cluster,
+			postgres.PostgresqlStatusList{Items: []postgres.PostgresqlStatus{
+				kubeletStaleReporting, readyReportingReplica,
+			}},
+		)
+		Expect(result.RequeueAfter).To(Equal(10 * time.Second))
+
+		fakeRecorder, ok := env.clusterReconciler.Recorder.(*record.FakeRecorder)
+		Expect(ok).To(BeTrue())
+
+		Expect(fakeRecorder.Events).ShouldNot(Receive(),
+			"kubelet-stale branch must stay event-less to avoid noise")
+	})
+})
+
+var _ = Describe("getPluginsNeededForReconcile", func() {
+	ptrBool := func(b bool) *bool { return &b }
+
+	It("returns an empty slice when no plugins or external clusters are configured", func() {
+		cluster := &apiv1.Cluster{}
+		Expect(getPluginsNeededForReconcile(cluster)).To(BeEmpty())
+	})
+
+	It("returns the names of enabled plugins from Spec.Plugins", func() {
+		cluster := &apiv1.Cluster{
+			Spec: apiv1.ClusterSpec{
+				Plugins: []apiv1.PluginConfiguration{
+					{Name: "plugin-a"},
+					{Name: "plugin-b", Enabled: ptrBool(true)},
+				},
+			},
+		}
+		Expect(getPluginsNeededForReconcile(cluster)).
+			To(ConsistOf("plugin-a", "plugin-b"))
+	})
+
+	It("skips plugins that are explicitly disabled", func() {
+		cluster := &apiv1.Cluster{
+			Spec: apiv1.ClusterSpec{
+				Plugins: []apiv1.PluginConfiguration{
+					{Name: "plugin-a"},
+					{Name: "plugin-b", Enabled: ptrBool(false)},
+				},
+			},
+		}
+		Expect(getPluginsNeededForReconcile(cluster)).
+			To(ConsistOf("plugin-a"))
+	})
+
+	It("includes plugins referenced by external clusters", func() {
+		cluster := &apiv1.Cluster{
+			Spec: apiv1.ClusterSpec{
+				ExternalClusters: []apiv1.ExternalCluster{
+					{
+						Name:                "source",
+						PluginConfiguration: &apiv1.PluginConfiguration{Name: "plugin-ext"},
+					},
+					{Name: "no-plugin"},
+				},
+			},
+		}
+		Expect(getPluginsNeededForReconcile(cluster)).
+			To(ConsistOf("plugin-ext"))
+	})
+
+	It("merges plugins from Spec.Plugins and Spec.ExternalClusters", func() {
+		cluster := &apiv1.Cluster{
+			Spec: apiv1.ClusterSpec{
+				Plugins: []apiv1.PluginConfiguration{
+					{Name: "plugin-a"},
+					{Name: "plugin-disabled", Enabled: ptrBool(false)},
+				},
+				ExternalClusters: []apiv1.ExternalCluster{
+					{
+						Name:                "source",
+						PluginConfiguration: &apiv1.PluginConfiguration{Name: "plugin-ext"},
+					},
+				},
+			},
+		}
+		Expect(getPluginsNeededForReconcile(cluster)).
+			To(ConsistOf("plugin-a", "plugin-ext"))
+	})
+
+	It("excludes external-cluster plugins that are explicitly disabled", func() {
+		// GetExternalClustersEnabledPluginNames honours
+		// PluginConfiguration.Enabled, so a disabled plugin on an external
+		// cluster does not contribute its name.
+		cluster := &apiv1.Cluster{
+			Spec: apiv1.ClusterSpec{
+				ExternalClusters: []apiv1.ExternalCluster{
+					{
+						Name: "source",
+						PluginConfiguration: &apiv1.PluginConfiguration{
+							Name:    "plugin-ext",
+							Enabled: ptrBool(false),
+						},
+					},
+				},
+			},
+		}
+		Expect(getPluginsNeededForReconcile(cluster)).To(BeEmpty())
+	})
+
+	It("deduplicates plugin names that appear in both Spec.Plugins and external clusters", func() {
+		cluster := &apiv1.Cluster{
+			Spec: apiv1.ClusterSpec{
+				Plugins: []apiv1.PluginConfiguration{
+					{Name: "plugin-shared"},
+				},
+				ExternalClusters: []apiv1.ExternalCluster{
+					{
+						Name:                "source",
+						PluginConfiguration: &apiv1.PluginConfiguration{Name: "plugin-shared"},
+					},
+				},
+			},
+		}
+		Expect(getPluginsNeededForReconcile(cluster)).
+			To(Equal([]string{"plugin-shared"}))
+	})
+})
+
+var _ = Describe("reconcileResources surfaces a permanently failed instance creation job", func() {
+	var env *testingEnvironment
+	var namespace string
+
+	BeforeEach(func() {
+		env = buildTestEnvironment()
+		namespace = newFakeNamespace(env.client)
+	})
+
+	// recoveryJob returns a recovery Job for the cluster with the given status,
+	// mimicking the bootstrap/recovery Job the operator creates.
+	recoveryJob := func(cluster *apiv1.Cluster, status batchv1.JobStatus) batchv1.Job {
+		return batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      cluster.Name + "-1-full-recovery",
+				Namespace: namespace,
+			},
+			Status: status,
+		}
+	}
+
+	It("reports the unrecoverable phase when a job reaches its backoff limit",
+		func(ctx SpecContext) {
+			cluster := newFakeCNPGCluster(env.client, namespace)
+			failedJob := recoveryJob(cluster, batchv1.JobStatus{
+				Failed: 7,
+				Conditions: []batchv1.JobCondition{
+					{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: "BackoffLimitExceeded"},
+				},
+			})
+
+			resources := &managedResources{jobs: batchv1.JobList{Items: []batchv1.Job{failedJob}}}
+
+			res, err := env.clusterReconciler.reconcileResources(ctx, cluster, resources, postgres.PostgresqlStatusList{})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(res.RequeueAfter).To(BeNumerically(">", 0))
+
+			var updated apiv1.Cluster
+			Expect(env.client.Get(ctx, types.NamespacedName{Name: cluster.Name, Namespace: namespace}, &updated)).
+				To(Succeed())
+			Expect(updated.Status.Phase).To(Equal(apiv1.PhaseUnrecoverable))
+			Expect(updated.Status.PhaseReason).To(ContainSubstring(failedJob.Name))
+		})
 })

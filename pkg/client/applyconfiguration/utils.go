@@ -44,6 +44,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &apiv1.BootstrapPgBaseBackupApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("BootstrapRecovery"):
 		return &apiv1.BootstrapRecoveryApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("CatalogComponentImage"):
+		return &apiv1.CatalogComponentImageApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("CatalogImage"):
 		return &apiv1.CatalogImageApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("CertificatesConfiguration"):
@@ -82,6 +84,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &apiv1.EphemeralVolumesSizeLimitConfigurationApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("ExtensionConfiguration"):
 		return &apiv1.ExtensionConfigurationApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("ExtensionEnvVar"):
+		return &apiv1.ExtensionEnvVarApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("ExtensionSpec"):
 		return &apiv1.ExtensionSpecApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("ExternalCluster"):

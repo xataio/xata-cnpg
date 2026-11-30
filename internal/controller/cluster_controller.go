@@ -25,12 +25,14 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/cloudnative-pg/machinery/pkg/log"
 	"github.com/cloudnative-pg/machinery/pkg/stringset"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	apierrs "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -72,6 +74,9 @@ const (
 	poolerClusterKey              = ".spec.cluster.name"
 	disableDefaultQueriesSpecPath = ".spec.monitoring.disableDefaultQueries"
 	imageCatalogKey               = ".spec.imageCatalog.name"
+	// usedPluginsClusterKey is a synthetic index key, not a real Cluster spec field;
+	// it is populated by getPluginsNeededForReconcile.
+	usedPluginsClusterKey = ".spec.usedPlugins"
 )
 
 var apiSGVString = apiv1.SchemeGroupVersion.String()
@@ -107,7 +112,7 @@ func NewClusterReconciler(
 		DiscoveryClient: discoveryClient,
 		Client:          operatorclient.NewExtendedClient(mgr.GetClient()),
 		Scheme:          mgr.GetScheme(),
-		Recorder:        mgr.GetEventRecorderFor("cloudnative-pg"),
+		Recorder:        mgr.GetEventRecorderFor("cloudnative-pg"), //nolint:staticcheck
 		Plugins:         plugins,
 		rolloutManager: rolloutManager.New(
 			configuration.Current.GetClustersRolloutDelay(),
@@ -125,6 +130,7 @@ var ErrNextLoop = utils.ErrNextLoop
 // +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingwebhookconfigurations,verbs=get;patch
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;delete;patch;create;watch
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;create;update
+// +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch
 // +kubebuilder:rbac:groups=monitoring.coreos.com,resources=podmonitors,verbs=get;create;list;watch;delete;patch
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=create;delete;get;list;watch;update;patch
 // +kubebuilder:rbac:groups=postgresql.cnpg.io,resources=clusters,verbs=get;list;watch;create;update;patch;delete
@@ -162,7 +168,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, err
 	}
 
-	if cluster == nil {
+	if cluster == nil || cluster.GetDeletionTimestamp() != nil {
 		if err := r.deleteDanglingMonitoringQueries(ctx, req.Namespace); err != nil {
 			contextLogger.Error(
 				err,
@@ -170,26 +176,33 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				"configMapName", apiv1.DefaultMonitoringConfigMapName,
 				"namespace", req.Namespace,
 			)
+			return ctrl.Result{}, err
 		}
 		if err := r.notifyDeletionToOwnedResources(ctx, req.NamespacedName); err != nil {
+			// Optimistic locking conflict is transient - requeue to retry
+			if apierrs.IsConflict(err) {
+				contextLogger.Info(
+					"Optimistic locking conflict while removing finalizers, requeueing",
+					"clusterName", req.Name,
+					"namespace", req.Namespace,
+				)
+				return ctrl.Result{RequeueAfter: time.Second}, nil
+			}
 			contextLogger.Error(
 				err,
 				"error while deleting finalizers of objects on the cluster",
 				"clusterName", req.Name,
 				"namespace", req.Namespace,
 			)
+			return ctrl.Result{}, err
 		}
-		return ctrl.Result{}, err
+		return ctrl.Result{}, nil
 	}
 
 	ctx = cluster.SetInContext(ctx)
 
 	// Load the plugins required to bootstrap and reconcile this cluster
-	enabledPluginNames := apiv1.GetPluginConfigurationEnabledPluginNames(cluster.Spec.Plugins)
-	enabledPluginNames = append(
-		enabledPluginNames,
-		apiv1.GetExternalClustersEnabledPluginNames(cluster.Spec.ExternalClusters)...,
-	)
+	enabledPluginNames := getPluginsNeededForReconcile(cluster)
 
 	pluginLoadingContext, cancelPluginLoading := context.WithTimeout(ctx, 5*time.Second)
 	defer cancelPluginLoading()
@@ -255,6 +268,18 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, err
 	}
 	return result, nil
+}
+
+// getPluginsNeededForReconcile returns the names of the plugins that must be
+// loaded for the reconciliation loop to interact with this cluster, collected
+// from both the cluster's plugin configuration and its external clusters.
+func getPluginsNeededForReconcile(cluster *apiv1.Cluster) []string {
+	names := apiv1.GetPluginConfigurationEnabledPluginNames(cluster.Spec.Plugins)
+	names = append(
+		names,
+		apiv1.GetExternalClustersEnabledPluginNames(cluster.Spec.ExternalClusters)...,
+	)
+	return stringset.From(names).ToSortedList()
 }
 
 // Inner reconcile loop. Anything inside can require the reconciliation loop to stop by returning ErrNextLoop
@@ -350,6 +375,18 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, cluster *apiv1.Cluste
 
 	if cluster.Status.CurrentPrimary != "" &&
 		cluster.Status.CurrentPrimary != cluster.Status.TargetPrimary {
+		// Mark the old primary as unhealthy on every pass while failover is
+		// in progress. This retries each second until it succeeds,
+		// complementing the immediate best-effort attempt in replicas.go.
+		if err := r.markOldPrimaryAsUnhealthy(
+			ctx, cluster.Status.CurrentPrimary, resources.instances.Items,
+		); err != nil {
+			contextLogger.Warning(
+				"Failed to strip primary label from old primary, will retry",
+				"oldPrimary", cluster.Status.CurrentPrimary,
+				"error", err)
+		}
+
 		contextLogger.Info("There is a switchover or a failover "+
 			"in progress, waiting for the operation to complete",
 			"currentPrimary", cluster.Status.CurrentPrimary,
@@ -464,10 +501,6 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, cluster *apiv1.Cluste
 		return res, err
 	}
 
-	if res, err := r.requireWALArchivingPluginOrDelete(ctx, instancesStatus); err != nil || !res.IsZero() {
-		return res, err
-	}
-
 	if res, err := replicaclusterswitch.Reconcile(
 		ctx, r.Client, cluster, r.InstanceClient, instancesStatus); res != nil || err != nil {
 		if res != nil {
@@ -476,37 +509,8 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, cluster *apiv1.Cluste
 		return ctrl.Result{}, err
 	}
 
-	// The instance list is sorted and will present the primary as the first
-	// element, followed by the replicas, the most updated coming first.
-	// Pods that are not responding will be at the end of the list. We use
-	// the information reported by the instance manager to sort the
-	// instances. When we need to elect a new primary, we take the first item
-	// on this list.
-	//
-	// Here we check the readiness status of the first Pod as we can't
-	// promote an instance that is not ready from the Kubernetes
-	// point-of-view: the services will not forward traffic to it even if
-	// PostgreSQL is up and running.
-	//
-	// An instance can be up and running even if the readiness probe is
-	// negative: this is going to happen, i.e., when an instance is
-	// un-fenced, and the Kubelet still hasn't refreshed the status of the
-	// readiness probe.
-	if instancesStatus.Len() > 0 {
-		mostAdvancedInstance := instancesStatus.Items[0]
-		hasHTTPStatus := mostAdvancedInstance.HasHTTPStatus()
-		isPodReady := mostAdvancedInstance.IsPodReady
-
-		if hasHTTPStatus && !isPodReady {
-			// The readiness probe status from the Kubelet is not updated, so
-			// we need to wait for it to be refreshed
-			contextLogger.Info(
-				"Waiting for the Kubelet to refresh the readiness probe",
-				"mostAdvancedInstanceName", mostAdvancedInstance.Pod.Name,
-				"hasHTTPStatus", hasHTTPStatus,
-				"isPodReady", isPodReady)
-			return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
-		}
+	if res := r.evaluatePodReadinessGuards(ctx, cluster, instancesStatus); !res.IsZero() {
+		return res, nil
 	}
 
 	// If the user has requested to hibernate the cluster, we do that before
@@ -558,15 +562,94 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, cluster *apiv1.Cluste
 		return res, err
 	}
 
-	// Calls post-reconcile hooks
-	if hookResult := postReconcilePluginHooks(ctx, cluster, cluster); hookResult.Err != nil ||
-		!hookResult.Result.IsZero() {
-		contextLogger.Info("Post-reconcile hook stopped the reconciliation loop",
-			"hookResult", hookResult)
-		return hookResult.Result, hookResult.Err
+	// Run plugin post-reconcile hooks, sync per-plugin statuses, and
+	// register PhaseHealthy as the LAST status mutation. See #8582.
+	return r.finalizeReconciliation(ctx, cnpgiClient.GetPluginClientFromContext(ctx), cluster)
+}
+
+// evaluatePodReadinessGuards short-circuits the reconciliation loop with a
+// requeue when the readiness information reported by the instance managers is
+// not consistent with a promotion or failover being safe. We can only promote
+// an instance that is Ready from the Kubernetes point of view, otherwise the
+// read-write service will not route traffic to it even if PostgreSQL is up
+// and running.
+//
+// Two branches are checked in order:
+//
+//   - Kubelet has not refreshed the readiness probe yet. The first element of
+//     the (post-sort) instance list is reporting a healthy /pg/status but the
+//     kubelet has not yet flipped the readiness probe to True (typical for a
+//     short window after un-fencing an instance). Waiting here prevents
+//     electing a primary that Kubernetes will refuse to route traffic to.
+//
+//   - Primary pod is Ready but its /pg/status endpoint is failing. A failing
+//     /pg/status on an otherwise Ready pod usually indicates an
+//     operator-to-pod connectivity issue rather than a genuine PostgreSQL
+//     health problem. The operator trusts the kubelet's readiness probe as
+//     the source of truth and defers its own failover decision until
+//     Kubernetes agrees the primary is not Ready. A PrimaryStatusCheckFailed
+//     Warning event is emitted so the deferral is visible via
+//     `kubectl describe cluster` and the events API; the Kubernetes event
+//     recorder dedupes by reason + message, so a sustained outage rolls up
+//     into one logical event with a growing count.
+//
+//     Without this branch the failover-election path would promote the
+//     healthiest replica: PostgresqlStatusList.Less pushes items with an
+//     Error to the tail, so the erroring primary ends up behind a healthy
+//     replica at Items[0] and gets supplanted on a mere network hiccup.
+//
+// Returns a zero Result when the caller can proceed with the rest of the
+// reconciliation.
+func (r *ClusterReconciler) evaluatePodReadinessGuards(
+	ctx context.Context,
+	cluster *apiv1.Cluster,
+	instancesStatus postgres.PostgresqlStatusList,
+) ctrl.Result {
+	if instancesStatus.Len() == 0 {
+		return ctrl.Result{}
 	}
 
-	return setStatusPluginHook(ctx, r.Client, cnpgiClient.GetPluginClientFromContext(ctx), cluster)
+	contextLogger := log.FromContext(ctx)
+
+	firstInstance := instancesStatus.Items[0]
+	hasHTTPStatus := firstInstance.HasHTTPStatus()
+	isPodReady := firstInstance.IsPodReady
+
+	if hasHTTPStatus && !isPodReady {
+		// The readiness probe status from the kubelet has not been refreshed
+		// yet, so we wait rather than electing a primary that Kubernetes will
+		// refuse to route traffic to.
+		contextLogger.Info(
+			"Waiting for the Kubelet to refresh the readiness probe",
+			"instanceName", firstInstance.Pod.Name,
+			"hasHTTPStatus", hasHTTPStatus,
+			"isPodReady", isPodReady)
+		return ctrl.Result{RequeueAfter: 10 * time.Second}
+	}
+
+	if cluster.Status.CurrentPrimary != "" &&
+		cluster.Status.CurrentPrimary == cluster.Status.TargetPrimary {
+		if unreachable, statusErr := instancesStatus.IsPodReadyAndNotReporting(
+			cluster.Status.CurrentPrimary,
+		); unreachable {
+			contextLogger.Warning(
+				"Primary pod is Ready but /pg/status is failing, short-circuiting reconcile",
+				"instanceName", cluster.Status.CurrentPrimary,
+				"err", statusErr)
+			r.Recorder.Eventf(
+				cluster,
+				"Warning",
+				"PrimaryStatusCheckFailed",
+				"Primary pod %s is Ready but the operator's /pg/status check failed; "+
+					"failover deferred until Kubernetes marks the primary as not Ready. "+
+					"See operator logs for the underlying error.",
+				cluster.Status.CurrentPrimary,
+			)
+			return ctrl.Result{RequeueAfter: 10 * time.Second}
+		}
+	}
+
+	return ctrl.Result{}
 }
 
 func (r *ClusterReconciler) ensureNoFailoverOnFullDisk(
@@ -602,30 +685,6 @@ func (r *ClusterReconciler) ensureNoFailoverOnFullDisk(
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
-}
-
-func (r *ClusterReconciler) requireWALArchivingPluginOrDelete(
-	ctx context.Context,
-	instances postgres.PostgresqlStatusList,
-) (ctrl.Result, error) {
-	contextLogger := log.FromContext(ctx).WithName("require_wal_archiving_plugin_delete")
-
-	for _, state := range instances.Items {
-		if !isTerminatedBecauseOfMissingWALArchivePlugin(state.Pod) {
-			contextLogger.Warning(
-				"Detected instance manager initialization procedure that failed "+
-					"because the required WAL archive plugin is missing. Deleting it to trigger rollout",
-				"targetPod", state.Pod.Name)
-			if err := r.Delete(ctx, state.Pod); err != nil {
-				contextLogger.Error(err, "Cannot delete the pod", "pod", state.Pod.Name)
-				return ctrl.Result{}, err
-			}
-
-			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
-		}
-	}
-
-	return ctrl.Result{}, nil
 }
 
 func (r *ClusterReconciler) handleSwitchover(
@@ -733,7 +792,43 @@ func (r *ClusterReconciler) reconcileResources(
 	resources *managedResources, instancesStatus postgres.PostgresqlStatusList,
 ) (ctrl.Result, error) {
 	contextLogger := log.FromContext(ctx)
-	runningJobs := resources.runningJobNames()
+
+	// Major upgrade reconciliation runs before the running-jobs guard
+	// because it owns the upgrade job lifecycle. A failed upgrade job
+	// (BackoffLimit=0) would otherwise block rollback detection.
+	if result, err := majorupgrade.Reconcile(
+		ctx,
+		r.Client,
+		r.Recorder,
+		cluster,
+		resources.instances.Items,
+		resources.pvcs.Items,
+		resources.jobs.Items,
+	); err != nil {
+		return ctrl.Result{}, fmt.Errorf("cannot reconcile in-place major version upgrades: %w", err)
+	} else if result != nil {
+		return *result, err
+	}
+
+	// A Job that creates an instance (bootstrap, recovery or replica creation)
+	// is counted as "running" until it succeeds, so a Job that has exhausted its
+	// backoff limit would otherwise keep the cluster waiting forever. Surface the
+	// failure in the phase instead. The cause is in the job logs and has to be
+	// investigated: there is no predefined recipe.
+	if failedJobs := resources.failedJobNames(); len(failedJobs) > 0 {
+		contextLogger.Warning("An instance creation job has failed", "failedJobs", failedJobs)
+
+		reason := fmt.Sprintf("Instance creation failed for the following jobs: %s. "+
+			"Check the job logs to investigate the cause of the failure.",
+			strings.Join(failedJobs, ", "))
+
+		if err := r.RegisterPhase(ctx, cluster, apiv1.PhaseUnrecoverable, reason); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+	}
+
+	runningJobs := resources.runningJobNames(cluster)
 
 	// Act on Pods and PVCs only if there is nothing that is currently being created or deleted
 
@@ -798,20 +893,6 @@ func (r *ClusterReconciler) reconcileResources(
 		return res, err
 	}
 
-	// In-place Postgres major version upgrades
-	if result, err := majorupgrade.Reconcile(
-		ctx,
-		r.Client,
-		cluster,
-		resources.instances.Items,
-		resources.pvcs.Items,
-		resources.jobs.Items,
-	); err != nil {
-		return ctrl.Result{}, fmt.Errorf("cannot reconcile in-place major version upgrades: %w", err)
-	} else if result != nil {
-		return *result, err
-	}
-
 	// Reconcile Pods
 	if res, err := r.reconcilePods(ctx, cluster, resources, instancesStatus); !res.IsZero() || err != nil {
 		return res, err
@@ -833,11 +914,6 @@ func (r *ClusterReconciler) reconcileResources(
 	// PhaseInplacePrimaryRestart will be patched to healthy in instance manager
 	if cluster.Status.Phase == apiv1.PhaseInplacePrimaryRestart {
 		return ctrl.Result{RequeueAfter: 1 * time.Second}, ErrNextLoop
-	}
-
-	// When everything is reconciled, update the status
-	if err := r.RegisterPhase(ctx, cluster, apiv1.PhaseHealthy, ""); err != nil {
-		return ctrl.Result{}, err
 	}
 
 	r.cleanupCompletedJobs(ctx, resources.jobs)
@@ -992,6 +1068,14 @@ func (r *ClusterReconciler) reconcilePods(
 		return r.createPrimaryInstance(ctx, cluster)
 	}
 
+	// Handle instances marked as unrecoverable before waiting for pods to be ready.
+	// This ensures pods annotated with alpha.cnpg.io/unrecoverable=true are
+	// deleted even when they can't report their status (e.g., postgres process
+	// not running, startup probe failing).
+	if res, err := r.reconcileUnrecoverableInstances(ctx, cluster, resources); !res.IsZero() || err != nil {
+		return res, err
+	}
+
 	// Stop acting here if there are non-ready Pods unless in maintenance reusing PVCs.
 	// The user have chosen to wait for the missing nodes to come up
 	if !(cluster.IsNodeMaintenanceWindowInProgress() && cluster.IsReusePVCEnabled()) &&
@@ -1005,16 +1089,7 @@ func (r *ClusterReconciler) reconcilePods(
 	// Are there missing nodes? Let's create one
 	if cluster.Status.Instances < cluster.Spec.Instances &&
 		instancesStatus.InstancesReportingStatus() == cluster.Status.Instances {
-		newNodeSerial, err := r.generateNodeSerial(ctx, cluster)
-		if err != nil {
-			return ctrl.Result{}, fmt.Errorf("cannot generate node serial: %w", err)
-		}
-		return r.joinReplicaInstance(ctx, newNodeSerial, cluster)
-	}
-
-	// Are there nodes to be removed? Remove one of them
-	if res, err := r.reconcileUnrecoverableInstances(ctx, cluster, resources); !res.IsZero() || err != nil {
-		return res, err
+		return r.joinReplicaInstance(ctx, nextNodeSerial(cluster), cluster)
 	}
 
 	// Should we scale down the cluster?
@@ -1063,12 +1138,20 @@ func (r *ClusterReconciler) reconcilePods(
 	// proceed with a rolling update to upgrade the instance manager
 	// to a version that reports the configuration status.
 	// If all pods report their configuration, wait until all instances
-	// report the same configuration.
+	// report the same configuration, unless the non-uniformity is caused
+	// by an operator upgrade that changed the hash algorithm. In that case
+	// configuration hashes will never converge on their own; proceeding
+	// to the rolling update (or in-place upgrade) is the only way forward.
 	if uniform := report.IsUniform(); uniform != nil && !*uniform {
-		contextLogger.Debug(
-			"Waiting for all Pods to have the same PostgreSQL configuration",
+		if !isConfigNonUniformityFromUpgrade(instancesStatus) {
+			contextLogger.Debug(
+				"Waiting for all Pods to have the same PostgreSQL configuration",
+				"configurationReport", report)
+			return ctrl.Result{RequeueAfter: 1 * time.Second}, ErrNextLoop
+		}
+		contextLogger.Info(
+			"Configuration non-uniformity caused by operator upgrade, proceeding with upgrade",
 			"configurationReport", report)
-		return ctrl.Result{RequeueAfter: 1 * time.Second}, ErrNextLoop
 	}
 
 	return r.handleRollingUpdate(ctx, cluster, instancesStatus)
@@ -1146,7 +1229,7 @@ func (r *ClusterReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manag
 		return err
 	}
 
-	return ctrl.NewControllerManagedBy(mgr).
+	ctrlBuilder := ctrl.NewControllerManagedBy(mgr).
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: maxConcurrentReconciles,
 		}).
@@ -1185,8 +1268,22 @@ func (r *ClusterReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manag
 			&apiv1.ClusterImageCatalog{},
 			handler.EnqueueRequestsFromMapFunc(r.mapClusterImageCatalogsToClusters()),
 			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{}),
-		).
-		Complete(r)
+		)
+
+	if configuration.Current.OperatorNamespace != "" {
+		ctrlBuilder = ctrlBuilder.Watches(
+			&discoveryv1.EndpointSlice{},
+			handler.EnqueueRequestsFromMapFunc(
+				r.mapPluginEndpointSlicesToClusters(configuration.Current.OperatorNamespace),
+			),
+			builder.WithPredicates(
+				predicate.GenerationChangedPredicate{},
+				operatorNamespaceServiceEndpointSlicePredicate(configuration.Current.OperatorNamespace),
+			),
+		)
+	}
+
+	return ctrlBuilder.Complete(r)
 }
 
 // jobOwnerIndexFunc maps a job definition to its owning cluster and
@@ -1236,6 +1333,19 @@ func (r *ClusterReconciler) createFieldIndexes(ctx context.Context, mgr ctrl.Man
 			}
 			return []string{"true"}
 		}); err != nil {
+		return err
+	}
+
+	// Create a new index field that allows mapping a cluster to all the
+	// plugins that are required to reconcile it
+	if err := mgr.GetFieldIndexer().IndexField(
+		ctx,
+		&apiv1.Cluster{},
+		usedPluginsClusterKey, func(rawObj client.Object) []string {
+			cluster := rawObj.(*apiv1.Cluster)
+			return getPluginsNeededForReconcile(cluster)
+		},
+	); err != nil {
 		return err
 	}
 

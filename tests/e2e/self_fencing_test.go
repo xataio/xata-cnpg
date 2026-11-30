@@ -30,6 +30,7 @@ import (
 	"github.com/xataio/xata-cnpg/pkg/specs"
 	"github.com/xataio/xata-cnpg/pkg/utils"
 	"github.com/xataio/xata-cnpg/tests"
+	clusterasserts "github.com/xataio/xata-cnpg/tests/internal/asserts/cluster"
 	"github.com/xataio/xata-cnpg/tests/utils/clusterutils"
 	"github.com/xataio/xata-cnpg/tests/utils/nodes"
 	"github.com/xataio/xata-cnpg/tests/utils/operator"
@@ -51,8 +52,8 @@ var _ = Describe("Self-fencing with liveness probe", Serial, Label(tests.LabelDi
 		if testLevelEnv.Depth < int(level) {
 			Skip("Test depth is lower than the amount requested for this test")
 		}
-		if !IsLocal() {
-			Skip("This test is only run on local cluster")
+		if !IsKind() {
+			Skip("This test only runs on kind clusters")
 		}
 	})
 
@@ -104,7 +105,7 @@ var _ = Describe("Self-fencing with liveness probe", Serial, Label(tests.LabelDi
 			Expect(err).ToNot(HaveOccurred())
 			namespace, err = env.CreateUniqueTestNamespace(env.Ctx, env.Client, namespacePrefix)
 			Expect(err).ToNot(HaveOccurred())
-			AssertCreateCluster(namespace, clusterName, clusterManifest, env)
+			clusterasserts.AssertCreateCluster(env, testTimeouts, namespace, clusterName, clusterManifest)
 		})
 
 		By("setting up the environment", func() {
@@ -115,7 +116,7 @@ var _ = Describe("Self-fencing with liveness probe", Serial, Label(tests.LabelDi
 			operatorPod, err := operator.GetPod(env.Ctx, env.Client)
 			Expect(err).NotTo(HaveOccurred())
 			if primaryPod.Spec.NodeName == operatorPod.Spec.NodeName {
-				AssertSwitchover(namespace, clusterName, env)
+				clusterasserts.AssertSwitchover(env, testTimeouts, namespace, clusterName)
 			}
 		})
 
@@ -128,8 +129,9 @@ var _ = Describe("Self-fencing with liveness probe", Serial, Label(tests.LabelDi
 		})
 
 		By("verifying that a new primary has been promoted", func() {
-			AssertClusterEventuallyReachesPhase(namespace, clusterName,
+			clusterasserts.AssertClusterEventuallyReachesPhase(env, namespace, clusterName,
 				[]string{apiv1.PhaseFailOver}, 120)
+
 			Eventually(func(g Gomega) {
 				cluster, err := clusterutils.Get(env.Ctx, env.Client, namespace, clusterName)
 				g.Expect(err).ToNot(HaveOccurred())

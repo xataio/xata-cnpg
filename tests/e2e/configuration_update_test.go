@@ -26,6 +26,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cloudnative-pg/machinery/pkg/image/reference"
+	"github.com/cloudnative-pg/machinery/pkg/postgres/version"
 	cnpgTypes "github.com/cloudnative-pg/machinery/pkg/types"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -36,7 +38,10 @@ import (
 
 	apiv1 "github.com/xataio/xata-cnpg/api/v1"
 	"github.com/xataio/xata-cnpg/pkg/specs"
+	"github.com/xataio/xata-cnpg/pkg/versions"
 	"github.com/xataio/xata-cnpg/tests"
+	clusterasserts "github.com/xataio/xata-cnpg/tests/internal/asserts/cluster"
+	pgasserts "github.com/xataio/xata-cnpg/tests/internal/asserts/postgres"
 	"github.com/xataio/xata-cnpg/tests/utils/clusterutils"
 	"github.com/xataio/xata-cnpg/tests/utils/exec"
 	"github.com/xataio/xata-cnpg/tests/utils/postgres"
@@ -122,8 +127,9 @@ var _ = Describe("Configuration update", Label(tests.LabelClusterMetadata), func
 
 		// Expect other config parameters applied together with a blockedParameter to not have changed
 		for _, pod := range podList.Items {
-			Eventually(QueryMatchExpectationPredicate(&pod, postgres.PostgresDBName,
-				"SHOW autovacuum_max_workers", "4"), RetryTimeout).ShouldNot(Succeed())
+			Eventually(pgasserts.QueryMatchExpectationPredicate(env, &pod, postgres.PostgresDBName,
+				"SHOW autovacuum_max_workers", "4"),
+				RetryTimeout).ShouldNot(Succeed())
 		}
 	}
 
@@ -197,16 +203,27 @@ var _ = Describe("Configuration update", Label(tests.LabelClusterMetadata), func
 		By("verify that work_mem result as expected", func() {
 			// Check that GUCs has been modified in every pod
 			for _, pod := range podList.Items {
-				Eventually(QueryMatchExpectationPredicate(&pod, postgres.PostgresDBName,
-					"SHOW work_mem", "8MB"), RetryTimeout).Should(Succeed())
+				Eventually(pgasserts.QueryMatchExpectationPredicate(env, &pod, postgres.PostgresDBName,
+					"SHOW work_mem", "8MB"),
+					RetryTimeout).Should(Succeed())
 			}
 		})
 	}
 
 	assertChangeImageAndGucs := func(namespace string, primaryUpdateMethod apiv1.PrimaryUpdateMethod) {
+		currentVersion, err := version.FromTag(env.PostgresImageTag)
+		Expect(err).NotTo(HaveOccurred())
+		defaultVersion, err := version.FromTag(reference.New(versions.DefaultImageName).Tag)
+		Expect(err).NotTo(HaveOccurred())
+		// Skip this test for development PostgreSQL versions (newer than default)
+		// because they may not have compatible extensions like pgaudit available.
+		// See https://github.com/cloudnative-pg/cloudnative-pg/issues/9331
+		if currentVersion.Major() > defaultVersion.Major() {
+			Skip("Running on a version newer than the default image, skipping this test")
+		}
+
 		cluster := &apiv1.Cluster{}
-		err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-			var err error
+		err = retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 			cluster, err = clusterutils.Get(env.Ctx, env.Client, namespace, clusterName)
 			Expect(err).NotTo(HaveOccurred())
 			cluster.Spec.ImageName = env.StandardImageName(targetTag)
@@ -223,19 +240,21 @@ var _ = Describe("Configuration update", Label(tests.LabelClusterMetadata), func
 
 		if primaryUpdateMethod == apiv1.PrimaryUpdateMethodRestart {
 			Expect(err).NotTo(HaveOccurred())
-			AssertClusterEventuallyReachesPhase(namespace, clusterName,
+			clusterasserts.AssertClusterEventuallyReachesPhase(env, namespace, clusterName,
 				[]string{apiv1.PhaseApplyingConfiguration, apiv1.PhaseUpgrade, apiv1.PhaseWaitingForInstancesToBeActive}, 30)
-			AssertClusterIsReady(namespace, clusterName, testTimeouts[timeouts.ClusterIsReadyQuick], env)
+
+			clusterasserts.AssertClusterIsReady(env, namespace, clusterName, testTimeouts[timeouts.ClusterIsReadyQuick])
 
 			By("verify that pgaudit is enabled", func() {
 				primary, err := clusterutils.GetPrimary(env.Ctx, env.Client, namespace, clusterName)
 				Expect(err).ToNot(HaveOccurred())
-				QueryMatchExpectationPredicate(primary, postgres.PostgresDBName,
+				pgasserts.QueryMatchExpectationPredicate(env, primary, postgres.PostgresDBName,
 					"SELECT extname FROM pg_extension WHERE extname = 'pgaudit'", "pgaudit")
-				QueryMatchExpectationPredicate(primary, postgres.PostgresDBName, "SHOW pgaudit.log", "all, -misc")
-				QueryMatchExpectationPredicate(primary, postgres.PostgresDBName, "SHOW pgaudit.log_catalog", "off")
-				QueryMatchExpectationPredicate(primary, postgres.PostgresDBName, "SHOW pgaudit.log_parameter", "on")
-				QueryMatchExpectationPredicate(primary, postgres.PostgresDBName, "SHOW pgaudit.log_relation", "on")
+
+				pgasserts.QueryMatchExpectationPredicate(env, primary, postgres.PostgresDBName, "SHOW pgaudit.log", "all, -misc")
+				pgasserts.QueryMatchExpectationPredicate(env, primary, postgres.PostgresDBName, "SHOW pgaudit.log_catalog", "off")
+				pgasserts.QueryMatchExpectationPredicate(env, primary, postgres.PostgresDBName, "SHOW pgaudit.log_parameter", "on")
+				pgasserts.QueryMatchExpectationPredicate(env, primary, postgres.PostgresDBName, "SHOW pgaudit.log_relation", "on")
 			})
 		}
 	}
@@ -260,9 +279,10 @@ var _ = Describe("Configuration update", Label(tests.LabelClusterMetadata), func
 			cluster := generateBaseCluster(namespace)
 			cluster.Spec.ImageName = env.MinimalImageName(targetTag)
 			cluster.Spec.PrimaryUpdateMethod = apiv1.PrimaryUpdateMethodSwitchover
+			clusterutils.AddTopologySpreadConstraint(cluster)
 			err = env.Client.Create(env.Ctx, cluster)
 			Expect(err).NotTo(HaveOccurred())
-			AssertClusterIsReady(cluster.Namespace, cluster.Name, testTimeouts[timeouts.ClusterIsReady], env)
+			clusterasserts.AssertClusterIsReady(env, cluster.Namespace, cluster.Name, testTimeouts[timeouts.ClusterIsReady])
 		})
 
 		It("1. reloading PG when a GUC requiring reload is modified", func() {
@@ -277,7 +297,8 @@ var _ = Describe("Configuration update", Label(tests.LabelClusterMetadata), func
 			// Connection should fail now because we are not supplying a password
 			By("verify that connections with an empty password fail by default", func() {
 				commandTimeout := time.Second * 10
-				_, _, err := exec.Command(env.Ctx, env.Interface, env.RestClientConfig, podList.Items[0],
+				_, _, err := exec.Command(
+					env.Ctx, env.Interface, env.RestClientConfig, podList.Items[0],
 					specs.PostgresContainerName, &commandTimeout,
 					"psql", "-U", "postgres", "-h", endpointName, "-tAc", "select 1",
 				)
@@ -292,11 +313,12 @@ var _ = Describe("Configuration update", Label(tests.LabelClusterMetadata), func
 				// The new pg_hba rule should be present in every pod
 				query := "select count(*) from pg_catalog.pg_hba_file_rules where type = 'host' and auth_method = 'trust'"
 				for _, pod := range podList.Items {
-					Eventually(QueryMatchExpectationPredicate(&pod, postgres.PostgresDBName,
-						query, "1"), RetryTimeout).Should(Succeed())
+					Eventually(pgasserts.QueryMatchExpectationPredicate(env, &pod, postgres.PostgresDBName,
+						query, "1"),
+						RetryTimeout).Should(Succeed())
 				}
 				// The connection should now work
-				AssertConnection(namespace, endpointName, postgres.PostgresDBName, postgres.PostgresDBName, "", env)
+				pgasserts.AssertConnection(env, namespace, endpointName, postgres.PostgresDBName, postgres.PostgresDBName, "")
 			})
 		})
 
@@ -308,17 +330,19 @@ var _ = Describe("Configuration update", Label(tests.LabelClusterMetadata), func
 				updateClusterPostgresParams(postgresParams, namespace)
 			})
 
-			AssertClusterEventuallyReachesPhase(namespace, clusterName,
+			clusterasserts.AssertClusterEventuallyReachesPhase(env, namespace, clusterName,
 				[]string{apiv1.PhaseApplyingConfiguration, apiv1.PhaseUpgrade, apiv1.PhaseWaitingForInstancesToBeActive}, 30)
-			AssertClusterIsReady(namespace, clusterName, testTimeouts[timeouts.ClusterIsReadyQuick], env)
+
+			clusterasserts.AssertClusterIsReady(env, namespace, clusterName, testTimeouts[timeouts.ClusterIsReadyQuick])
 
 			By("verify that shared_buffers setting changed", func() {
 				// Check that the new parameter has been modified in every pod
 				podList, err := clusterutils.ListPods(env.Ctx, env.Client, namespace, clusterName)
 				Expect(err).ToNot(HaveOccurred())
 				for _, pod := range podList.Items {
-					Eventually(QueryMatchExpectationPredicate(&pod, postgres.PostgresDBName,
-						"SHOW shared_buffers", "256MB"), RetryTimeout).Should(Succeed())
+					Eventually(pgasserts.QueryMatchExpectationPredicate(env, &pod, postgres.PostgresDBName,
+						"SHOW shared_buffers", "256MB"),
+						RetryTimeout).Should(Succeed())
 				}
 			})
 
@@ -334,19 +358,22 @@ var _ = Describe("Configuration update", Label(tests.LabelClusterMetadata), func
 				updateClusterPostgresParams(postgresParams, namespace)
 			})
 
-			AssertClusterEventuallyReachesPhase(namespace, clusterName,
+			clusterasserts.AssertClusterEventuallyReachesPhase(env, namespace, clusterName,
 				[]string{apiv1.PhaseApplyingConfiguration, apiv1.PhaseUpgrade, apiv1.PhaseWaitingForInstancesToBeActive}, 30)
-			AssertClusterIsReady(namespace, clusterName, testTimeouts[timeouts.ClusterIsReadyQuick], env)
+
+			clusterasserts.AssertClusterIsReady(env, namespace, clusterName, testTimeouts[timeouts.ClusterIsReadyQuick])
 
 			By("verify that both parameters have been modified in each pod", func() {
 				// Check that both parameters have been modified in each pod
 				podList, err := clusterutils.ListPods(env.Ctx, env.Client, namespace, clusterName)
 				Expect(err).ToNot(HaveOccurred())
 				for _, pod := range podList.Items {
-					Eventually(QueryMatchExpectationPredicate(&pod, postgres.PostgresDBName,
-						"SHOW max_replication_slots", "16"), RetryTimeout).Should(Succeed())
-					Eventually(QueryMatchExpectationPredicate(&pod, postgres.PostgresDBName,
-						"SHOW maintenance_work_mem", "128MB"), RetryTimeout).Should(Succeed())
+					Eventually(pgasserts.QueryMatchExpectationPredicate(env, &pod, postgres.PostgresDBName,
+						"SHOW max_replication_slots", "16"),
+						RetryTimeout).Should(Succeed())
+					Eventually(pgasserts.QueryMatchExpectationPredicate(env, &pod, postgres.PostgresDBName,
+						"SHOW maintenance_work_mem", "128MB"),
+						RetryTimeout).Should(Succeed())
 				}
 			})
 
@@ -375,17 +402,19 @@ var _ = Describe("Configuration update", Label(tests.LabelClusterMetadata), func
 				updateClusterPostgresParams(postgresParams, namespace)
 			})
 
-			AssertClusterEventuallyReachesPhase(namespace, clusterName,
+			clusterasserts.AssertClusterEventuallyReachesPhase(env, namespace, clusterName,
 				[]string{apiv1.PhaseApplyingConfiguration, apiv1.PhaseUpgrade, apiv1.PhaseWaitingForInstancesToBeActive}, 30)
-			AssertClusterIsReady(namespace, clusterName, testTimeouts[timeouts.ClusterIsReadyQuick], env)
+
+			clusterasserts.AssertClusterIsReady(env, namespace, clusterName, testTimeouts[timeouts.ClusterIsReadyQuick])
 
 			By("verify that max_connections has been decreased in every pod", func() {
 				// Check that the new GUC has been modified in every pod
 				podList, err := clusterutils.ListPods(env.Ctx, env.Client, namespace, clusterName)
 				Expect(err).ToNot(HaveOccurred())
 				for _, pod := range podList.Items {
-					Eventually(QueryMatchExpectationPredicate(&pod, postgres.PostgresDBName,
-						"SHOW max_connections", "105"), RetryTimeout).Should(Succeed())
+					Eventually(pgasserts.QueryMatchExpectationPredicate(env, &pod, postgres.PostgresDBName,
+						"SHOW max_connections", "105"),
+						RetryTimeout).Should(Succeed())
 				}
 			})
 
@@ -400,17 +429,19 @@ var _ = Describe("Configuration update", Label(tests.LabelClusterMetadata), func
 				updateClusterPostgresParams(postgresParams, namespace)
 			})
 
-			AssertClusterEventuallyReachesPhase(namespace, clusterName,
+			clusterasserts.AssertClusterEventuallyReachesPhase(env, namespace, clusterName,
 				[]string{apiv1.PhaseApplyingConfiguration, apiv1.PhaseUpgrade, apiv1.PhaseWaitingForInstancesToBeActive}, 30)
-			AssertClusterIsReady(namespace, clusterName, testTimeouts[timeouts.ClusterIsReadyQuick], env)
+
+			clusterasserts.AssertClusterIsReady(env, namespace, clusterName, testTimeouts[timeouts.ClusterIsReadyQuick])
 
 			By("verify that the max_connections has been set to default in every pod", func() {
 				// Check that the new parameter has been modified in every pod
 				podList, err := clusterutils.ListPods(env.Ctx, env.Client, namespace, clusterName)
 				Expect(err).ToNot(HaveOccurred())
 				for _, pod := range podList.Items {
-					Eventually(QueryMatchExpectationPredicate(&pod, postgres.PostgresDBName,
-						"SHOW max_connections", "100"), RetryTimeout).Should(Succeed())
+					Eventually(pgasserts.QueryMatchExpectationPredicate(env, &pod, postgres.PostgresDBName,
+						"SHOW max_connections", "100"),
+						RetryTimeout).Should(Succeed())
 				}
 			})
 
@@ -425,8 +456,9 @@ var _ = Describe("Configuration update", Label(tests.LabelClusterMetadata), func
 				query := "select count(1) from pg_catalog.pg_ident_file_mappings;"
 
 				By("check that there is the expected number of entry in pg_ident_file_mappings", func() {
-					Eventually(QueryMatchExpectationPredicate(primaryPod, postgres.PostgresDBName,
-						query, "3"), RetryTimeout).Should(Succeed())
+					Eventually(pgasserts.QueryMatchExpectationPredicate(env, primaryPod, postgres.PostgresDBName,
+						query, "4"),
+						RetryTimeout).Should(Succeed())
 				})
 
 				By("apply configuration update", func() {
@@ -434,8 +466,9 @@ var _ = Describe("Configuration update", Label(tests.LabelClusterMetadata), func
 				})
 
 				By("verify that there is one more entry in pg_ident_file_mappings", func() {
-					Eventually(QueryMatchExpectationPredicate(primaryPod, postgres.PostgresDBName,
-						query, "4"), RetryTimeout).Should(Succeed())
+					Eventually(pgasserts.QueryMatchExpectationPredicate(env, primaryPod, postgres.PostgresDBName,
+						query, "5"),
+						RetryTimeout).Should(Succeed())
 				})
 			}
 		})
@@ -455,9 +488,10 @@ var _ = Describe("Configuration update", Label(tests.LabelClusterMetadata), func
 			cluster := generateBaseCluster(namespace)
 			cluster.Spec.ImageName = env.MinimalImageName(targetTag)
 			cluster.Spec.PrimaryUpdateMethod = apiv1.PrimaryUpdateMethodRestart
+			clusterutils.AddTopologySpreadConstraint(cluster)
 			err = env.Client.Create(env.Ctx, cluster)
 			Expect(err).NotTo(HaveOccurred())
-			AssertClusterIsReady(cluster.Namespace, cluster.Name, testTimeouts[timeouts.ClusterIsReady], env)
+			clusterasserts.AssertClusterIsReady(env, cluster.Namespace, cluster.Name, testTimeouts[timeouts.ClusterIsReady])
 		})
 
 		It("1. reloading PG when a GUC requiring reload is modified", func() {
@@ -465,6 +499,9 @@ var _ = Describe("Configuration update", Label(tests.LabelClusterMetadata), func
 		})
 
 		It("2. restarting (in place) the primary after increasing max_connection", func() {
+			// Ensure cluster is fully ready after previous test configuration change
+			clusterasserts.AssertClusterIsReady(env, namespace, clusterName, testTimeouts[timeouts.ClusterIsReadyQuick])
+
 			var oldPrimaryPodName string
 			var newMaxConnectionsValue int
 			var primaryStartTime time.Time
@@ -523,8 +560,9 @@ var _ = Describe("Configuration update", Label(tests.LabelClusterMetadata), func
 				podList, err := clusterutils.ListPods(env.Ctx, env.Client, namespace, clusterName)
 				Expect(err).ToNot(HaveOccurred())
 				for _, pod := range podList.Items {
-					Eventually(QueryMatchExpectationPredicate(&pod, postgres.PostgresDBName,
-						"SHOW max_connections", strconv.Itoa(newMaxConnectionsValue)), 180).Should(Succeed())
+					Eventually(pgasserts.QueryMatchExpectationPredicate(env, &pod, postgres.PostgresDBName,
+						"SHOW max_connections", strconv.Itoa(newMaxConnectionsValue)),
+						180).Should(Succeed())
 				}
 			})
 

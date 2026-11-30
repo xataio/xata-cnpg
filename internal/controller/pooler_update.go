@@ -33,6 +33,7 @@ import (
 
 	apiv1 "github.com/xataio/xata-cnpg/api/v1"
 	"github.com/xataio/xata-cnpg/internal/configuration"
+	"github.com/xataio/xata-cnpg/pkg/servicespec"
 	"github.com/xataio/xata-cnpg/pkg/specs/pgbouncer"
 	"github.com/xataio/xata-cnpg/pkg/utils"
 )
@@ -139,6 +140,7 @@ func (r *PoolerReconciler) reconcileService(
 
 	if resources.Service == nil {
 		contextLog.Info("Creating the service")
+		servicespec.SetLastApplied(&expectedService.ObjectMeta, &expectedService.Spec)
 		err := r.Create(ctx, expectedService)
 		if err != nil && !apierrs.IsAlreadyExists(err) {
 			return err
@@ -148,13 +150,22 @@ func (r *PoolerReconciler) reconcileService(
 	}
 
 	patchedService := resources.Service.DeepCopy()
-	patchedService.Spec = expectedService.Spec
+	if err := servicespec.ApplyProposedChanges(
+		&patchedService.Spec,
+		&expectedService.Spec,
+		resources.Service.Annotations,
+	); err != nil {
+		return err
+	}
 	utils.MergeObjectsMetadata(patchedService, expectedService)
 
 	if reflect.DeepEqual(patchedService.ObjectMeta, resources.Service.ObjectMeta) &&
 		reflect.DeepEqual(patchedService.Spec, resources.Service.Spec) {
 		return nil
 	}
+
+	// Store the proposed spec for future three-way merges
+	servicespec.SetLastApplied(&patchedService.ObjectMeta, &expectedService.Spec)
 
 	contextLog.Info("Updating the service metadata")
 
@@ -233,7 +244,7 @@ func (r *PoolerReconciler) updateServiceAccount(
 
 	if resources.ServiceAccount == nil {
 		serviceAccount := pgbouncer.ServiceAccount(pooler)
-		ensureServiceAccountHaveImagePullSecret(resources.ServiceAccount, pullSecretName)
+		ensureServiceAccountHaveImagePullSecret(serviceAccount, pullSecretName)
 		contextLog.Info("Creating service account")
 		if err := ctrl.SetControllerReference(pooler, serviceAccount, r.Scheme); err != nil {
 			return err

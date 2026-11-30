@@ -172,7 +172,7 @@ var _ = Describe("ConfigureNewInstance role creation", func() {
 		mockSuperUser.ExpectExec(`CREATE ROLE \"app_user\" LOGIN`).
 			WillReturnResult(sqlmock.NewResult(1, 1))
 
-		// executeQueries brackets each user query with SET search_path / RESET
+		// executeQueries brackets the batch with SET / RESET search_path
 		// so user-authored DDL still resolves into "$user", public.
 		mockSuperUser.ExpectExec(regexp.QuoteMeta(`SET search_path TO "$user", public`)).
 			WillReturnResult(sqlmock.NewResult(0, 0))
@@ -211,36 +211,39 @@ var _ = Describe("ConfigureNewInstance role creation", func() {
 })
 
 var _ = Describe("executeQueries search_path bracketing", func() {
-	It("brackets each user query with SET search_path and RESET search_path", func() {
-		db, mock, err := sqlmock.New()
-		Expect(err).NotTo(HaveOccurred())
-		defer func() {
-			_ = db.Close()
-		}()
+	DescribeTable("wraps the whole batch with one SET / RESET search_path",
+		func(queries []string) {
+			db, mock, err := sqlmock.New()
+			Expect(err).NotTo(HaveOccurred())
+			defer func() {
+				_ = db.Close()
+			}()
 
-		mock.MatchExpectationsInOrder(true)
-		mock.ExpectExec(regexp.QuoteMeta(`SET search_path TO "$user", public`)).
-			WillReturnResult(sqlmock.NewResult(0, 0))
-		mock.ExpectExec(regexp.QuoteMeta(`CREATE TABLE foo (id int)`)).
-			WillReturnResult(sqlmock.NewResult(0, 0))
-		mock.ExpectExec(regexp.QuoteMeta(`RESET search_path`)).
-			WillReturnResult(sqlmock.NewResult(0, 0))
-		mock.ExpectExec(regexp.QuoteMeta(`SET search_path TO "$user", public`)).
-			WillReturnResult(sqlmock.NewResult(0, 0))
-		mock.ExpectExec(regexp.QuoteMeta(`GRANT ALL ON foo TO app`)).
-			WillReturnResult(sqlmock.NewResult(0, 0))
-		mock.ExpectExec(regexp.QuoteMeta(`RESET search_path`)).
-			WillReturnResult(sqlmock.NewResult(0, 0))
+			mock.MatchExpectationsInOrder(true)
+			mock.ExpectExec(regexp.QuoteMeta(`SET search_path TO "$user", public`)).
+				WillReturnResult(sqlmock.NewResult(0, 0))
+			for _, q := range queries {
+				mock.ExpectExec(regexp.QuoteMeta(q)).
+					WillReturnResult(sqlmock.NewResult(0, 0))
+			}
+			mock.ExpectExec(regexp.QuoteMeta(`RESET search_path`)).
+				WillReturnResult(sqlmock.NewResult(0, 0))
 
-		info := InitInfo{}
-		err = info.executeQueries(db, []string{
+			info := InitInfo{}
+			Expect(info.executeQueries(db, queries)).To(Succeed())
+			Expect(mock.ExpectationsWereMet()).NotTo(HaveOccurred())
+		},
+		Entry("with independent statements", []string{
 			"CREATE TABLE foo (id int)",
 			"GRANT ALL ON foo TO app",
-		})
-
-		Expect(err).NotTo(HaveOccurred())
-		Expect(mock.ExpectationsWereMet()).NotTo(HaveOccurred())
-	})
+		}),
+		// Verifies that a user-issued SET inside the batch persists for
+		// subsequent statements (matches pre-pin PostgreSQL semantics).
+		Entry("with a user-issued SET search_path inside", []string{
+			"SET search_path TO my_schema",
+			"CREATE TABLE foo (id int)",
+		}),
+	)
 
 	It("is a no-op when there are no queries", func() {
 		db, mock, err := sqlmock.New()

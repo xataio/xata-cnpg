@@ -25,13 +25,20 @@ import (
 	"strings"
 	"time"
 
-	"github.com/blang/semver"
+	"github.com/Masterminds/semver/v3"
+	"github.com/cloudnative-pg/machinery/pkg/image/reference"
+	"github.com/cloudnative-pg/machinery/pkg/postgres/version"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	apiv1 "github.com/xataio/xata-cnpg/api/v1"
 	"github.com/xataio/xata-cnpg/pkg/postgres"
+	"github.com/xataio/xata-cnpg/pkg/specs"
+	"github.com/xataio/xata-cnpg/pkg/versions"
 	"github.com/xataio/xata-cnpg/tests"
+	clusterasserts "github.com/xataio/xata-cnpg/tests/internal/asserts/cluster"
+	pgasserts "github.com/xataio/xata-cnpg/tests/internal/asserts/postgres"
+	"github.com/xataio/xata-cnpg/tests/internal/resources"
 	"github.com/xataio/xata-cnpg/tests/utils/clusterutils"
 	postgresutils "github.com/xataio/xata-cnpg/tests/utils/postgres"
 	"github.com/xataio/xata-cnpg/tests/utils/timeouts"
@@ -53,20 +60,28 @@ var _ = Describe("ImageVolume Extensions", Label(tests.LabelImageVolumeExtension
 		if testLevelEnv.Depth < int(level) {
 			Skip("Test depth is lower than the amount requested for this test")
 		}
-		if !IsLocal() {
-			Skip("This test is only run on local cluster")
+		if !(IsKind() || IsK3D()) {
+			Skip("This test only runs on kind or k3d clusters")
 		}
 		if env.PostgresVersion < 18 {
 			Skip("This test is only run on PostgreSQL v18 or greater")
 		}
+		// Require a stable PostgreSQL version
+		// Image volume extensions are not available for Beta/RC versions
+		// of PostgreSQL
+		defaultVersion, err := version.FromTag(reference.New(versions.DefaultImageName).Tag)
+		Expect(err).NotTo(HaveOccurred())
+		if env.PostgresVersion > defaultVersion.Major() {
+			Skip("Running on a version newer than the default image, skipping this test")
+		}
 		// Require K8S 1.33 or greater
 		versionInfo, err := env.Interface.Discovery().ServerVersion()
 		Expect(err).NotTo(HaveOccurred())
-		currentVersion, err := semver.Parse(strings.TrimPrefix(versionInfo.String(), "v"))
+		currentVersion, err := semver.NewVersion(strings.TrimPrefix(versionInfo.String(), "v"))
 		Expect(err).NotTo(HaveOccurred())
-		k8s133, err := semver.Parse("1.33.0")
+		k8s133, err := semver.NewVersion("1.33.0")
 		Expect(err).NotTo(HaveOccurred())
-		if currentVersion.LT(k8s133) {
+		if currentVersion.LessThan(k8s133) {
 			Skip("This test runs only on Kubernetes 1.33 or greater")
 		}
 	})
@@ -75,10 +90,11 @@ var _ = Describe("ImageVolume Extensions", Label(tests.LabelImageVolumeExtension
 
 	assertVolumeMounts := func(podList *corev1.PodList, imageVolumeExtension string) {
 		found := false
+		volumeName := specs.SanitizeExtensionNameForVolume(imageVolumeExtension)
 		mountPath := filepath.Join(postgres.ExtensionsBaseDirectory, imageVolumeExtension)
 		for _, pod := range podList.Items {
 			for _, volumeMount := range pod.Spec.Containers[0].VolumeMounts {
-				if volumeMount.Name == imageVolumeExtension && volumeMount.MountPath == mountPath {
+				if volumeMount.Name == volumeName && volumeMount.MountPath == mountPath {
 					found = true
 				}
 			}
@@ -88,9 +104,10 @@ var _ = Describe("ImageVolume Extensions", Label(tests.LabelImageVolumeExtension
 
 	assertVolumes := func(podList *corev1.PodList, imageVolumeExtension string) {
 		found := false
+		volumeName := specs.SanitizeExtensionNameForVolume(imageVolumeExtension)
 		for _, pod := range podList.Items {
 			for _, volume := range pod.Spec.Volumes {
-				if volume.Name == imageVolumeExtension && volume.Image.Reference != "" {
+				if volume.Name == volumeName && volume.Image.Reference != "" {
 					found = true
 				}
 			}
@@ -169,8 +186,8 @@ var _ = Describe("ImageVolume Extensions", Label(tests.LabelImageVolumeExtension
 			Expect(err).ToNot(HaveOccurred())
 			databaseName, err = yaml.GetResourceNameFromYAML(env.Scheme, databaseManifest)
 			Expect(err).NotTo(HaveOccurred())
-			AssertCreateCluster(namespace, clusterName, clusterManifest, env)
-			CreateResourceFromFile(namespace, databaseManifest)
+			clusterasserts.AssertCreateCluster(env, testTimeouts, namespace, clusterName, clusterManifest)
+			resources.CreateResourceFromFile(env, namespace, databaseManifest)
 		})
 
 		By("checking volumes and volumeMounts", func() {
@@ -218,9 +235,9 @@ var _ = Describe("ImageVolume Extensions", Label(tests.LabelImageVolumeExtension
 				g.Expect(env.Client.Update(env.Ctx, database)).To(Succeed())
 			}, 60, 5).Should(Succeed())
 
-			AssertClusterEventuallyReachesPhase(namespace, clusterName,
+			clusterasserts.AssertClusterEventuallyReachesPhase(env, namespace, clusterName,
 				[]string{apiv1.PhaseUpgrade, apiv1.PhaseWaitingForInstancesToBeActive}, 30)
-			AssertClusterIsReady(namespace, clusterName, testTimeouts[timeouts.ClusterIsReadyQuick], env)
+			clusterasserts.AssertClusterIsReady(env, namespace, clusterName, testTimeouts[timeouts.ClusterIsReadyQuick])
 
 			podList, err := clusterutils.ListPods(env.Ctx, env.Client, namespace, clusterName)
 			Expect(err).ToNot(HaveOccurred())
@@ -233,8 +250,10 @@ var _ = Describe("ImageVolume Extensions", Label(tests.LabelImageVolumeExtension
 			primary, err := clusterutils.GetPrimary(env.Ctx, env.Client, namespace, clusterName)
 			Expect(err).ToNot(HaveOccurred())
 
-			QueryMatchExpectationPredicate(primary, postgresutils.PostgresDBName, "SHOW hnsw.iterative_scan", "on")
-			QueryMatchExpectationPredicate(primary, postgresutils.PostgresDBName, "SHOW ivfflat.iterative_scan", "on")
+			pgasserts.QueryMatchExpectationPredicate(env, primary, postgresutils.PostgresDBName,
+				"SHOW hnsw.iterative_scan", "on")
+			pgasserts.QueryMatchExpectationPredicate(env, primary, postgresutils.PostgresDBName,
+				"SHOW ivfflat.iterative_scan", "on")
 		})
 
 		By("verifying the extension's usage ", func() {

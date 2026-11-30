@@ -21,13 +21,17 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	volumesnapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	apierrs "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/discovery"
@@ -37,6 +41,7 @@ import (
 	"k8s.io/utils/ptr"
 	k8client "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	apiv1 "github.com/xataio/xata-cnpg/api/v1"
@@ -197,10 +202,16 @@ var _ = Describe("cluster_create unit tests", func() {
 				}, &afterChangesService)
 				Expect(err).ToNot(HaveOccurred())
 
-				Expect(afterChangesService.Spec.Selector).ToNot(Equal(before.Spec.Selector))
-				Expect(afterChangesService.Spec.Selector).To(Equal(expectedLabels))
+				for k, v := range expectedLabels {
+					Expect(afterChangesService.Spec.Selector).To(HaveKeyWithValue(k, v))
+				}
 				Expect(afterChangesService.Labels).To(Equal(before.Labels))
-				Expect(afterChangesService.Annotations).To(Equal(before.Annotations))
+				// The reconciler now stores a lastAppliedServiceSpec annotation
+				// for three-way merge, so we check that original annotations are preserved
+				for k, v := range before.Annotations {
+					Expect(afterChangesService.Annotations).To(HaveKeyWithValue(k, v))
+				}
+				Expect(afterChangesService.Annotations).To(HaveKey(utils.LastAppliedSpecAnnotationName))
 			}
 
 			var readOnlyService, readWriteService, readService, anyService *corev1.Service
@@ -762,7 +773,19 @@ var _ = Describe("CreateOrPatchPodMonitor", func() {
 		Expect(err).ToNot(HaveOccurred())
 	})
 
-	It("should remove the PodMonitor if it is disabled when the PodMonitor exists", func() {
+	It("should remove the PodMonitor if it is disabled and is owned by a cluster", func() {
+		cluster := apiv1.Cluster{
+			TypeMeta: metav1.TypeMeta{
+				Kind:       apiv1.ClusterKind,
+				APIVersion: apiSGVString,
+			},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-cluster",
+				Namespace: "default",
+			},
+		}
+		cluster.SetInheritedDataAndOwnership(&manager.podMonitor.ObjectMeta)
+
 		// Create the PodMonitor with the fake client
 		err := fakeCli.Create(ctx, manager.podMonitor)
 		Expect(err).ToNot(HaveOccurred())
@@ -783,6 +806,33 @@ var _ = Describe("CreateOrPatchPodMonitor", func() {
 		)
 		Expect(err).To(HaveOccurred())
 		Expect(apierrs.IsNotFound(err)).To(BeTrue())
+	})
+
+	It("should NOT remove the PodMonitor if it is not owned by a cluster", func() {
+		unownedPodMonitor := &monitoringv1.PodMonitor{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test",
+				Namespace: "default",
+			},
+		}
+		err := fakeCli.Create(ctx, unownedPodMonitor)
+		Expect(err).ToNot(HaveOccurred())
+
+		manager.isEnabled = false
+		err = createOrPatchPodMonitor(ctx, fakeCli, fakeDiscoveryClient, manager)
+		Expect(err).ToNot(HaveOccurred())
+
+		podMonitor := &monitoringv1.PodMonitor{}
+		err = fakeCli.Get(
+			ctx,
+			types.NamespacedName{
+				Name:      manager.podMonitor.Name,
+				Namespace: manager.podMonitor.Namespace,
+			},
+			podMonitor,
+		)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(podMonitor.Name).To(Equal("test"))
 	})
 
 	It("should patch the PodMonitor with updated labels and annotations", func() {
@@ -1266,6 +1316,80 @@ var _ = Describe("Service Reconciling", func() {
 				Expect(updatedService.Spec.Selector).To(Equal(proposedService.Spec.Selector))
 			})
 
+			It("should update the service spec when using patch strategy and spec fields change", func() {
+				existingService := proposedService.DeepCopy()
+				existingService.Annotations = map[string]string{
+					utils.UpdateStrategyAnnotation: string(apiv1.ServiceUpdateStrategyPatch),
+				}
+				existingService.Spec.Type = corev1.ServiceTypeLoadBalancer
+				existingService.Spec.LoadBalancerSourceRanges = []string{"10.0.0.0/8"}
+				err := serviceClient.Update(ctx, existingService)
+				Expect(err).NotTo(HaveOccurred())
+
+				proposedService.Annotations = map[string]string{
+					utils.UpdateStrategyAnnotation: string(apiv1.ServiceUpdateStrategyPatch),
+				}
+				proposedService.Spec.Type = corev1.ServiceTypeLoadBalancer
+				proposedService.Spec.LoadBalancerSourceRanges = []string{"10.0.0.0/8", "172.16.0.0/12"}
+
+				err = reconciler.serviceReconciler(ctx, &cluster, proposedService, true)
+				Expect(err).NotTo(HaveOccurred())
+
+				var updatedService corev1.Service
+				err = serviceClient.Get(ctx, types.NamespacedName{
+					Name:      proposedService.Name,
+					Namespace: proposedService.Namespace,
+				}, &updatedService)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(updatedService.Spec.LoadBalancerSourceRanges).To(Equal([]string{"10.0.0.0/8", "172.16.0.0/12"}))
+			})
+
+			It("should not trigger unnecessary updates when only Kubernetes-managed fields differ", func() {
+				singleStack := corev1.IPFamilyPolicySingleStack
+				clusterPolicy := corev1.ServiceInternalTrafficPolicyCluster
+				existingService := proposedService.DeepCopy()
+				existingService.Spec.Type = corev1.ServiceTypeLoadBalancer
+				existingService.Spec.ClusterIP = "10.96.0.1"
+				existingService.Spec.ClusterIPs = []string{"10.96.0.1"}
+				existingService.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv4Protocol}
+				existingService.Spec.IPFamilyPolicy = &singleStack
+				existingService.Spec.InternalTrafficPolicy = &clusterPolicy
+				existingService.Spec.SessionAffinity = corev1.ServiceAffinityNone
+				existingService.Spec.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyLocal
+				existingService.Spec.Ports = []corev1.ServicePort{
+					{
+						Port: 80, Protocol: corev1.ProtocolTCP,
+						TargetPort: intstr.FromInt32(80), NodePort: 31234,
+					},
+				}
+				existingService.Spec.HealthCheckNodePort = 30000
+				err := serviceClient.Update(ctx, existingService)
+				Expect(err).NotTo(HaveOccurred())
+
+				proposedService.Spec.Type = corev1.ServiceTypeLoadBalancer
+				proposedService.Spec.Ports = []corev1.ServicePort{{Port: 80}}
+				proposedService.Spec.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyLocal
+
+				err = reconciler.serviceReconciler(ctx, &cluster, proposedService, true)
+				Expect(err).NotTo(HaveOccurred())
+
+				var updatedService corev1.Service
+				err = serviceClient.Get(ctx, types.NamespacedName{
+					Name:      proposedService.Name,
+					Namespace: proposedService.Namespace,
+				}, &updatedService)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(updatedService.Spec.ClusterIP).To(Equal("10.96.0.1"))
+				Expect(updatedService.Spec.Ports[0].NodePort).To(Equal(int32(31234)))
+				Expect(updatedService.Spec.Ports[0].Protocol).To(Equal(corev1.ProtocolTCP))
+				Expect(updatedService.Spec.Ports[0].TargetPort).To(Equal(intstr.FromInt32(80)))
+				Expect(updatedService.Spec.HealthCheckNodePort).To(Equal(int32(30000)))
+				Expect(updatedService.Spec.IPFamilies).To(Equal([]corev1.IPFamily{corev1.IPv4Protocol}))
+				Expect(updatedService.Spec.IPFamilyPolicy).To(Equal(&singleStack))
+				Expect(updatedService.Spec.InternalTrafficPolicy).To(Equal(&clusterPolicy))
+				Expect(updatedService.Spec.SessionAffinity).To(Equal(corev1.ServiceAffinityNone))
+			})
+
 			It("should preserve existing labels and annotations added by third parties", func() {
 				existingService := proposedService.DeepCopy()
 				existingService.Labels = map[string]string{"custom-label": "value"}
@@ -1341,6 +1465,345 @@ var _ = Describe("Service Reconciling", func() {
 				&corev1.Service{},
 			)
 			Expect(apierrs.IsNotFound(err)).To(BeTrue())
+		})
+	})
+})
+
+var _ = Describe("node serial allocation", func() {
+	var env *testingEnvironment
+	BeforeEach(func() {
+		env = buildTestEnvironment()
+	})
+
+	Describe("nextNodeSerial", func() {
+		It("returns LatestGeneratedNode + 1 without mutating the cluster", func() {
+			cluster := &apiv1.Cluster{
+				Status: apiv1.ClusterStatus{LatestGeneratedNode: 5},
+			}
+			Expect(nextNodeSerial(cluster)).To(Equal(6))
+			Expect(cluster.Status.LatestGeneratedNode).To(Equal(5))
+		})
+
+		It("returns 1 for a fresh cluster", func() {
+			Expect(nextNodeSerial(&apiv1.Cluster{})).To(Equal(1))
+		})
+	})
+
+	Describe("recordGeneratedNodeSerial", func() {
+		It("advances and persists the counter when below the target", func(ctx SpecContext) {
+			namespace := newFakeNamespace(env.client)
+			cluster := newFakeCNPGCluster(env.client, namespace, func(c *apiv1.Cluster) {
+				c.Status.LatestGeneratedNode = 1
+			})
+
+			Expect(env.clusterReconciler.recordGeneratedNodeSerial(ctx, cluster, 2)).To(Succeed())
+			Expect(cluster.Status.LatestGeneratedNode).To(Equal(2))
+
+			var fetched apiv1.Cluster
+			Expect(env.client.Get(ctx, k8client.ObjectKeyFromObject(cluster), &fetched)).To(Succeed())
+			Expect(fetched.Status.LatestGeneratedNode).To(Equal(2))
+		})
+
+		It("is a no-op when the counter already matches the target", func(ctx SpecContext) {
+			namespace := newFakeNamespace(env.client)
+			cluster := newFakeCNPGCluster(env.client, namespace, func(c *apiv1.Cluster) {
+				c.Status.LatestGeneratedNode = 3
+			})
+
+			Expect(env.clusterReconciler.recordGeneratedNodeSerial(ctx, cluster, 3)).To(Succeed())
+			Expect(cluster.Status.LatestGeneratedNode).To(Equal(3))
+		})
+	})
+
+	Describe("Job adoption safety", func() {
+		scheme := schemeBuilder.BuildWithAllKnownScheme()
+
+		clusterOwnerRef := func(cluster *apiv1.Cluster) metav1.OwnerReference {
+			return metav1.OwnerReference{
+				APIVersion: apiv1.SchemeGroupVersion.String(),
+				Kind:       apiv1.ClusterKind,
+				Name:       cluster.Name,
+				UID:        cluster.UID,
+				Controller: ptr.To(true),
+			}
+		}
+
+		newReplicaCluster := func() *apiv1.Cluster {
+			cluster := &apiv1.Cluster{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       apiv1.ClusterKind,
+					APIVersion: apiv1.SchemeGroupVersion.String(),
+				},
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-cluster",
+					Namespace: "default",
+					UID:       "test-cluster-uid",
+				},
+				Spec: apiv1.ClusterSpec{
+					Instances:            2,
+					StorageConfiguration: apiv1.StorageConfiguration{Size: "1Gi"},
+				},
+				Status: apiv1.ClusterStatus{
+					LatestGeneratedNode: 1,
+					Instances:           1,
+				},
+			}
+			cluster.SetDefaults()
+			return cluster
+		}
+
+		newPrimaryCluster := func() *apiv1.Cluster {
+			cluster := newReplicaCluster()
+			cluster.Spec.Instances = 1
+			cluster.Status.LatestGeneratedNode = 0
+			cluster.Status.Instances = 0
+			return cluster
+		}
+
+		buildClient := func(cluster *apiv1.Cluster, extraObjs []k8client.Object,
+			fns interceptor.Funcs,
+		) k8client.WithWatch {
+			objs := append([]k8client.Object{cluster}, extraObjs...)
+			return fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithStatusSubresource(&apiv1.Cluster{}).
+				WithIndex(&batchv1.Job{}, jobOwnerKey, jobOwnerIndexFunc).
+				WithIndex(&apiv1.Backup{}, ".spec.cluster.name", func(rawObj k8client.Object) []string {
+					return []string{rawObj.(*apiv1.Backup).Spec.Cluster.Name}
+				}).
+				WithObjects(objs...).
+				WithInterceptorFuncs(fns).
+				Build()
+		}
+
+		// conflictOnSerialBump forces an optimistic-lock conflict only on the
+		// status write that advances LatestGeneratedNode to serial 2 (the value
+		// recordGeneratedNodeSerial persists for this 1->2 scale-up). The earlier
+		// RegisterPhase write, which leaves the counter at 1, is let through, so
+		// the Job and PVCs are created and only the final counter persist fails.
+		conflictOnSerialBump := interceptor.Funcs{
+			SubResourcePatch: func(
+				ctx context.Context,
+				cl k8client.Client,
+				subResourceName string,
+				obj k8client.Object,
+				patch k8client.Patch,
+				opts ...k8client.SubResourcePatchOption,
+			) error {
+				if c, isCluster := obj.(*apiv1.Cluster); isCluster && subResourceName == "status" &&
+					c.Status.LatestGeneratedNode >= 2 {
+					return apierrs.NewConflict(
+						schema.GroupResource{
+							Group:    apiv1.SchemeGroupVersion.Group,
+							Resource: "clusters",
+						},
+						obj.GetName(),
+						fmt.Errorf("forced conflict"),
+					)
+				}
+				return cl.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+			},
+			SubResourceUpdate: func(
+				ctx context.Context,
+				cl k8client.Client,
+				subResourceName string,
+				obj k8client.Object,
+				opts ...k8client.SubResourceUpdateOption,
+			) error {
+				if c, isCluster := obj.(*apiv1.Cluster); isCluster && subResourceName == "status" &&
+					c.Status.LatestGeneratedNode >= 2 {
+					return apierrs.NewConflict(
+						schema.GroupResource{
+							Group:    apiv1.SchemeGroupVersion.Group,
+							Resource: "clusters",
+						},
+						obj.GetName(),
+						fmt.Errorf("forced conflict"),
+					)
+				}
+				return cl.SubResource(subResourceName).Update(ctx, obj, opts...)
+			},
+		}
+
+		Context("joinReplicaInstance", func() {
+			It("does not advance LatestGeneratedNode when persisting the serial fails "+
+				"after the Job and PVCs are created", func(ctx SpecContext) {
+				cluster := newReplicaCluster()
+				cl := buildClient(cluster, nil, conflictOnSerialBump)
+
+				r := &ClusterReconciler{
+					Client:   cl,
+					Scheme:   scheme,
+					Recorder: record.NewFakeRecorder(10),
+				}
+
+				_, err := r.joinReplicaInstance(ctx, nextNodeSerial(cluster), cluster)
+				Expect(err).To(HaveOccurred())
+
+				// The PVC for the new serial was created before the counter
+				// persist failed: resources are committed but the counter stays
+				// put. EnrichStatus reconciles this gap on a later loop.
+				var pvcs corev1.PersistentVolumeClaimList
+				Expect(cl.List(ctx, &pvcs, k8client.InNamespace(cluster.Namespace))).To(Succeed())
+				pvcNames := make([]string, 0, len(pvcs.Items))
+				for i := range pvcs.Items {
+					pvcNames = append(pvcNames, pvcs.Items[i].Name)
+				}
+				Expect(pvcNames).To(ContainElement(specs.GetInstanceName(cluster.Name, 2)))
+
+				var fetched apiv1.Cluster
+				Expect(cl.Get(ctx, k8client.ObjectKeyFromObject(cluster), &fetched)).To(Succeed())
+				Expect(fetched.Status.LatestGeneratedNode).To(Equal(1))
+			})
+
+			It("adopts an owned existing Job and persists the serial bump", func(ctx SpecContext) {
+				cluster := newReplicaCluster()
+				existingJob := &batchv1.Job{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            specs.GetInstanceName(cluster.Name, 2) + "-join",
+						Namespace:       cluster.Namespace,
+						OwnerReferences: []metav1.OwnerReference{clusterOwnerRef(cluster)},
+					},
+				}
+
+				cl := buildClient(cluster, []k8client.Object{existingJob}, interceptor.Funcs{})
+
+				r := &ClusterReconciler{
+					Client:   cl,
+					Scheme:   scheme,
+					Recorder: record.NewFakeRecorder(10),
+				}
+
+				_, err := r.joinReplicaInstance(ctx, nextNodeSerial(cluster), cluster)
+				Expect(errors.Is(err, ErrNextLoop)).To(BeTrue(), "expected ErrNextLoop, got %v", err)
+
+				var fetched apiv1.Cluster
+				Expect(cl.Get(ctx, k8client.ObjectKeyFromObject(cluster), &fetched)).To(Succeed())
+				Expect(fetched.Status.LatestGeneratedNode).To(Equal(2))
+
+				var pvcs corev1.PersistentVolumeClaimList
+				Expect(cl.List(ctx, &pvcs, k8client.InNamespace(cluster.Namespace))).To(Succeed())
+				pvcNames := make([]string, 0, len(pvcs.Items))
+				for i := range pvcs.Items {
+					pvcNames = append(pvcNames, pvcs.Items[i].Name)
+				}
+				Expect(pvcNames).To(ContainElement(specs.GetInstanceName(cluster.Name, 2)))
+			})
+
+			It("refuses to adopt a Job not owned by the cluster", func(ctx SpecContext) {
+				cluster := newReplicaCluster()
+				existingJob := &batchv1.Job{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      specs.GetInstanceName(cluster.Name, 2) + "-join",
+						Namespace: cluster.Namespace,
+					},
+				}
+
+				cl := buildClient(cluster, []k8client.Object{existingJob}, interceptor.Funcs{})
+
+				r := &ClusterReconciler{
+					Client:   cl,
+					Scheme:   scheme,
+					Recorder: record.NewFakeRecorder(10),
+				}
+
+				_, err := r.joinReplicaInstance(ctx, nextNodeSerial(cluster), cluster)
+				Expect(err).To(MatchError(ContainSubstring("refusing to adopt job")))
+
+				var fetched apiv1.Cluster
+				Expect(cl.Get(ctx, k8client.ObjectKeyFromObject(cluster), &fetched)).To(Succeed())
+				Expect(fetched.Status.LatestGeneratedNode).To(Equal(1))
+			})
+
+			It("requeues without error when the cache lags behind AlreadyExists", func(ctx SpecContext) {
+				cluster := newReplicaCluster()
+				jobName := specs.GetInstanceName(cluster.Name, 2) + "-join"
+				staleCache := interceptor.Funcs{
+					Create: func(
+						_ context.Context,
+						_ k8client.WithWatch,
+						obj k8client.Object,
+						_ ...k8client.CreateOption,
+					) error {
+						if j, ok := obj.(*batchv1.Job); ok && j.Name == jobName {
+							return apierrs.NewAlreadyExists(
+								schema.GroupResource{Group: "batch", Resource: "jobs"},
+								j.Name,
+							)
+						}
+						return nil
+					},
+				}
+
+				cl := buildClient(cluster, nil, staleCache)
+
+				r := &ClusterReconciler{
+					Client:   cl,
+					Scheme:   scheme,
+					Recorder: record.NewFakeRecorder(10),
+				}
+
+				result, err := r.joinReplicaInstance(ctx, nextNodeSerial(cluster), cluster)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+
+				var fetched apiv1.Cluster
+				Expect(cl.Get(ctx, k8client.ObjectKeyFromObject(cluster), &fetched)).To(Succeed())
+				Expect(fetched.Status.LatestGeneratedNode).To(Equal(1))
+			})
+		})
+
+		Context("createPrimaryInstance", func() {
+			It("adopts an owned existing Job and persists the serial bump", func(ctx SpecContext) {
+				cluster := newPrimaryCluster()
+				existingJob := &batchv1.Job{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            specs.GetInstanceName(cluster.Name, 1) + "-initdb",
+						Namespace:       cluster.Namespace,
+						OwnerReferences: []metav1.OwnerReference{clusterOwnerRef(cluster)},
+					},
+				}
+
+				cl := buildClient(cluster, []k8client.Object{existingJob}, interceptor.Funcs{})
+
+				r := &ClusterReconciler{
+					Client:   cl,
+					Scheme:   scheme,
+					Recorder: record.NewFakeRecorder(10),
+				}
+
+				_, err := r.createPrimaryInstance(ctx, cluster)
+				Expect(errors.Is(err, ErrNextLoop)).To(BeTrue(), "expected ErrNextLoop, got %v", err)
+
+				var fetched apiv1.Cluster
+				Expect(cl.Get(ctx, k8client.ObjectKeyFromObject(cluster), &fetched)).To(Succeed())
+				Expect(fetched.Status.LatestGeneratedNode).To(Equal(1))
+			})
+
+			It("refuses to adopt a primary Job not owned by the cluster", func(ctx SpecContext) {
+				cluster := newPrimaryCluster()
+				existingJob := &batchv1.Job{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      specs.GetInstanceName(cluster.Name, 1) + "-initdb",
+						Namespace: cluster.Namespace,
+					},
+				}
+
+				cl := buildClient(cluster, []k8client.Object{existingJob}, interceptor.Funcs{})
+
+				r := &ClusterReconciler{
+					Client:   cl,
+					Scheme:   scheme,
+					Recorder: record.NewFakeRecorder(10),
+				}
+
+				_, err := r.createPrimaryInstance(ctx, cluster)
+				Expect(err).To(MatchError(ContainSubstring("refusing to adopt job")))
+
+				var fetched apiv1.Cluster
+				Expect(cl.Get(ctx, k8client.ObjectKeyFromObject(cluster), &fetched)).To(Succeed())
+				Expect(fetched.Status.LatestGeneratedNode).To(Equal(0))
+			})
 		})
 	})
 })

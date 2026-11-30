@@ -314,7 +314,7 @@ var _ = DescribeTable("test creation of volume mounts",
 		},
 		[]corev1.VolumeMount{
 			{
-				Name:             "pgdata",
+				Name:             pgdataVolumeName,
 				ReadOnly:         false,
 				MountPath:        "/var/lib/postgresql/data",
 				SubPath:          "",
@@ -352,7 +352,7 @@ var _ = DescribeTable("test creation of volume mounts",
 		},
 		[]corev1.VolumeMount{
 			{
-				Name:             "pgdata",
+				Name:             pgdataVolumeName,
 				ReadOnly:         false,
 				MountPath:        "/var/lib/postgresql/data",
 				SubPath:          "",
@@ -390,7 +390,7 @@ var _ = DescribeTable("test creation of volume mounts",
 		},
 		[]corev1.VolumeMount{
 			{
-				Name:             "fragglerock",
+				Name:             "tbs-fragglerock",
 				ReadOnly:         false,
 				MountPath:        "/var/lib/postgresql/tablespaces/fragglerock",
 				SubPath:          "",
@@ -398,7 +398,7 @@ var _ = DescribeTable("test creation of volume mounts",
 				SubPathExpr:      "",
 			},
 			{
-				Name:             "futurama",
+				Name:             "tbs-futurama",
 				ReadOnly:         false,
 				MountPath:        "/var/lib/postgresql/tablespaces/futurama",
 				SubPath:          "",
@@ -424,7 +424,7 @@ var _ = DescribeTable("test creation of volumes",
 		},
 		[]corev1.Volume{
 			{
-				Name: "pgdata",
+				Name: pgdataVolumeName,
 				VolumeSource: corev1.VolumeSource{
 					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
 						ClaimName: "pod-1",
@@ -443,7 +443,7 @@ var _ = DescribeTable("test creation of volumes",
 		},
 		[]corev1.Volume{
 			{
-				Name: "pgdata",
+				Name: pgdataVolumeName,
 				VolumeSource: corev1.VolumeSource{
 					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
 						ClaimName: "pod-1",
@@ -481,7 +481,7 @@ var _ = DescribeTable("test creation of volumes",
 		},
 		[]corev1.Volume{
 			{
-				Name: "fragglerock",
+				Name: "tbs-fragglerock",
 				VolumeSource: corev1.VolumeSource{
 					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
 						ClaimName: "pod-1-tbs-fragglerock",
@@ -489,7 +489,7 @@ var _ = DescribeTable("test creation of volumes",
 				},
 			},
 			{
-				Name: "futurama",
+				Name: "tbs-futurama",
 				VolumeSource: corev1.VolumeSource{
 					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
 						ClaimName: "pod-1-tbs-futurama",
@@ -585,10 +585,24 @@ var _ = Describe("ImageVolume Extensions", func() {
 			It("should create a Volume for each Extension", func() {
 				extensionVolumes := createExtensionVolumes(&cluster)
 				Expect(len(extensionVolumes)).To(BeEquivalentTo(2))
-				Expect(extensionVolumes[0].Name).To(Equal("foo"))
+				Expect(extensionVolumes[0].Name).To(Equal("ext-foo"))
 				Expect(extensionVolumes[0].VolumeSource.Image.Reference).To(Equal("foo:dev"))
-				Expect(extensionVolumes[1].Name).To(Equal("bar"))
+				Expect(extensionVolumes[1].Name).To(Equal("ext-bar"))
 				Expect(extensionVolumes[1].VolumeSource.Image.Reference).To(Equal("bar:dev"))
+			})
+			It("should sanitize extension names with underscores for volume names", func() {
+				cluster.Spec.PostgresConfiguration.Extensions = []apiv1.ExtensionConfiguration{
+					{
+						Name: "pg_ivm",
+						ImageVolumeSource: corev1.ImageVolumeSource{
+							Reference: "pg_ivm:latest",
+						},
+					},
+				}
+				extensionVolumes := createExtensionVolumes(&cluster)
+				Expect(len(extensionVolumes)).To(BeEquivalentTo(1))
+				Expect(extensionVolumes[0].Name).To(Equal("ext-pg-ivm"))
+				Expect(extensionVolumes[0].VolumeSource.Image.Reference).To(Equal("pg_ivm:latest"))
 			})
 		})
 	})
@@ -609,11 +623,48 @@ var _ = Describe("ImageVolume Extensions", func() {
 				)
 				extensionVolumeMounts := createExtensionVolumeMounts(&cluster)
 				Expect(len(extensionVolumeMounts)).To(BeEquivalentTo(2))
-				Expect(extensionVolumeMounts[0].Name).To(Equal("foo"))
+				Expect(extensionVolumeMounts[0].Name).To(Equal("ext-foo"))
 				Expect(extensionVolumeMounts[0].MountPath).To(Equal(fooMountPath))
-				Expect(extensionVolumeMounts[1].Name).To(Equal("bar"))
+				Expect(extensionVolumeMounts[1].Name).To(Equal("ext-bar"))
 				Expect(extensionVolumeMounts[1].MountPath).To(Equal(barMountPath))
 			})
+			It("should sanitize extension names with underscores for volume mount names", func() {
+				cluster.Spec.PostgresConfiguration.Extensions = []apiv1.ExtensionConfiguration{
+					{
+						Name: "pg_ivm",
+						ImageVolumeSource: corev1.ImageVolumeSource{
+							Reference: "pg_ivm:latest",
+						},
+					},
+				}
+				extensionVolumeMounts := createExtensionVolumeMounts(&cluster)
+				Expect(len(extensionVolumeMounts)).To(BeEquivalentTo(1))
+				Expect(extensionVolumeMounts[0].Name).To(Equal("ext-pg-ivm"))
+				Expect(extensionVolumeMounts[0].MountPath).To(Equal(postgres.ExtensionsBaseDirectory + "/pg_ivm"))
+			})
+		})
+	})
+
+	Context("SanitizeExtensionNameForVolume", func() {
+		It("should add ext- prefix and replace underscores with hyphens", func() {
+			Expect(SanitizeExtensionNameForVolume("pg_ivm")).To(Equal("ext-pg-ivm"))
+		})
+
+		It("should handle multiple underscores", func() {
+			Expect(SanitizeExtensionNameForVolume("my_custom_extension")).To(Equal("ext-my-custom-extension"))
+		})
+
+		It("should add ext- prefix to names without underscores", func() {
+			Expect(SanitizeExtensionNameForVolume("foo")).To(Equal("ext-foo"))
+			Expect(SanitizeExtensionNameForVolume("foo-bar")).To(Equal("ext-foo-bar"))
+		})
+
+		It("should handle mixed underscores and hyphens", func() {
+			Expect(SanitizeExtensionNameForVolume("pg_foo-bar")).To(Equal("ext-pg-foo-bar"))
+		})
+
+		It("should handle consecutive underscores", func() {
+			Expect(SanitizeExtensionNameForVolume("pg__stat")).To(Equal("ext-pg--stat"))
 		})
 	})
 })

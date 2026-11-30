@@ -22,6 +22,7 @@ package walrestore
 import (
 	"context"
 
+	barmanRestorer "github.com/cloudnative-pg/barman-cloud/pkg/restorer"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
@@ -214,5 +215,141 @@ var _ = Describe("Function restoreWALViaPgBackRest", func() {
 		err := restoreWALViaPgBackRest(context.TODO(), &cluster,
 			"000000010000000000000001", "pg_wal/RECOVERYXLOG")
 		Expect(err).To(MatchError(pgbackrest.ErrWALNotFound))
+	})
+})
+
+var _ = Describe("validateTimelineHistoryFile", func() {
+	It("should allow regular WAL files to pass through", func(ctx SpecContext) {
+		cluster := &apiv1.Cluster{
+			Status: apiv1.ClusterStatus{
+				CurrentPrimary: "primary-pod",
+				TimelineID:     5,
+			},
+		}
+
+		err := validateTimelineHistoryFile(ctx, "000000010000000000000001", cluster, "replica-pod")
+		Expect(err).ToNot(HaveOccurred())
+	})
+
+	It("should allow invalid history filenames to pass through", func(ctx SpecContext) {
+		cluster := &apiv1.Cluster{
+			Status: apiv1.ClusterStatus{
+				CurrentPrimary: "primary-pod",
+				TimelineID:     5,
+			},
+		}
+
+		err := validateTimelineHistoryFile(ctx, "invalid.history", cluster, "replica-pod")
+		Expect(err).ToNot(HaveOccurred())
+	})
+
+	It("should allow primary to download any timeline", func(ctx SpecContext) {
+		cluster := &apiv1.Cluster{
+			Status: apiv1.ClusterStatus{
+				CurrentPrimary: "primary-pod",
+				TimelineID:     5,
+			},
+		}
+
+		err := validateTimelineHistoryFile(ctx, "00000064.history", cluster, "primary-pod")
+		Expect(err).ToNot(HaveOccurred())
+	})
+
+	It("should allow target primary (being promoted) to download any timeline", func(ctx SpecContext) {
+		cluster := &apiv1.Cluster{
+			Status: apiv1.ClusterStatus{
+				CurrentPrimary: "old-primary",
+				TargetPrimary:  "new-primary",
+				TimelineID:     5,
+			},
+		}
+
+		err := validateTimelineHistoryFile(ctx, "00000064.history", cluster, "new-primary")
+		Expect(err).ToNot(HaveOccurred())
+	})
+
+	It("should allow replica to download current timeline", func(ctx SpecContext) {
+		cluster := &apiv1.Cluster{
+			Status: apiv1.ClusterStatus{
+				CurrentPrimary: "primary-pod",
+				TimelineID:     33,
+			},
+		}
+
+		err := validateTimelineHistoryFile(ctx, "00000021.history", cluster, "replica-pod")
+		Expect(err).ToNot(HaveOccurred())
+	})
+
+	It("should allow replica to download past timeline", func(ctx SpecContext) {
+		cluster := &apiv1.Cluster{
+			Status: apiv1.ClusterStatus{
+				CurrentPrimary: "primary-pod",
+				TimelineID:     33,
+			},
+		}
+
+		err := validateTimelineHistoryFile(ctx, "00000010.history", cluster, "replica-pod")
+		Expect(err).ToNot(HaveOccurred())
+	})
+
+	It("should reject future timeline for replica", func(ctx SpecContext) {
+		cluster := &apiv1.Cluster{
+			Status: apiv1.ClusterStatus{
+				CurrentPrimary: "primary-pod",
+				TimelineID:     33,
+			},
+		}
+
+		err := validateTimelineHistoryFile(ctx, "00000022.history", cluster, "replica-pod")
+		Expect(err).To(Equal(barmanRestorer.ErrWALNotFound))
+	})
+
+	It("should reject future timeline for replica with large timeline difference", func(ctx SpecContext) {
+		cluster := &apiv1.Cluster{
+			Status: apiv1.ClusterStatus{
+				CurrentPrimary: "primary-pod",
+				TimelineID:     5,
+			},
+		}
+
+		err := validateTimelineHistoryFile(ctx, "00000064.history", cluster, "replica-pod")
+		Expect(err).To(Equal(barmanRestorer.ErrWALNotFound))
+	})
+
+	It("should reject a future timeline history file for an established replica",
+		func(ctx SpecContext) {
+			cluster := &apiv1.Cluster{
+				Status: apiv1.ClusterStatus{
+					CurrentPrimary: "primary-pod",
+					TargetPrimary:  "primary-pod",
+					TimelineID:     20,
+				},
+			}
+
+			err := validateTimelineHistoryFile(ctx, "00000015.history", cluster, "replica-pod")
+			Expect(err).To(Equal(barmanRestorer.ErrWALNotFound))
+		})
+
+	It("should allow any history file when cluster timeline is not yet established", func(ctx SpecContext) {
+		cluster := &apiv1.Cluster{
+			Status: apiv1.ClusterStatus{
+				CurrentPrimary: "primary-pod",
+				TimelineID:     0,
+			},
+		}
+
+		err := validateTimelineHistoryFile(ctx, "00000014.history", cluster, "replica-pod")
+		Expect(err).ToNot(HaveOccurred())
+	})
+
+	It("should allow any history file when no primary has been elected yet (empty cluster status)", func(ctx SpecContext) {
+		cluster := &apiv1.Cluster{
+			Status: apiv1.ClusterStatus{
+				TimelineID: 0,
+			},
+		}
+
+		err := validateTimelineHistoryFile(ctx, "00000014.history", cluster, "restore-pod")
+		Expect(err).ToNot(HaveOccurred())
 	})
 })

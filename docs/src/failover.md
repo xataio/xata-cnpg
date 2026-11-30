@@ -30,11 +30,12 @@ controller will initiate the failover process, in two steps:
    Meanwhile, the former primary pod will restart, detect that it is no longer
    the primary, and become a replica node.
 
-!!! Important
+:::info[Important]
     The two-phase procedure helps ensure the WAL receivers can stop in an orderly
     fashion, and that the failing primary will not start streaming WALs again upon
     restart. These safeguards prevent timeline discrepancies between the new primary
     and the replicas.
+:::
 
 During the time the failing primary is being shut down:
 
@@ -44,17 +45,18 @@ During the time the failing primary is being shut down:
 2. If the fast shutdown fails, or its timeout is exceeded, a PostgreSQL's
    *immediate shutdown* is initiated.
 
-!!! Info
+:::info
     "Fast" mode does not wait for PostgreSQL clients to disconnect and will
     terminate an online backup in progress. All active transactions are rolled back
     and clients are forcibly disconnected, then the server is shut down.
     "Immediate" mode will abort all PostgreSQL server processes immediately,
     without a clean shutdown.
+:::
 
 ## RTO and RPO impact
 
-Failover may result in the service being impacted ([RTO](before_you_start.md#rto))
-and/or data being lost ([RPO](before_you_start.md#rpo)):
+Failover may result in the service being impacted ([RTO](before_you_start.md#postgresql-terminology))
+and/or data being lost ([RPO](before_you_start.md#postgresql-terminology)):
 
 1. During the time when the primary has started to fail, and before the controller
    starts failover procedures, queries in transit, WAL writes, checkpoints and
@@ -68,13 +70,14 @@ and/or data being lost ([RPO](before_you_start.md#rpo)):
    started, the cluster will operate without a primary and thus be impaired - but
    with no data loss.
 
-!!! Note
+:::note
     The timeout that controls fast shutdown is set by `.spec.switchoverDelay`,
     as in the case of a switchover. Increasing the time for fast shutdown is safer
     from an RPO point of view, but possibly delays the return to normal operation -
     negatively affecting RTO.
+:::
 
-!!! Warning
+:::warning
     As already mentioned in the ["Instance Manager" section](instance_manager.md)
     when explaining the switchover process, the `.spec.switchoverDelay` option
     affects the RPO and RTO of your PostgreSQL database. Setting it to a low value,
@@ -82,6 +85,7 @@ and/or data being lost ([RPO](before_you_start.md#rpo)):
     level. On the contrary, setting it to a high value, might remove the risk of
     data loss while leaving the cluster without an active primary for a longer time
     during the switchover.
+:::
 
 ## Delayed failover
 
@@ -98,6 +102,49 @@ expected outage.
 
 Enabling a new configuration option to delay failover provides a mechanism to
 prevent premature failover for short-lived network or node instability.
+
+## Detection of node-level failures
+
+When the node hosting the primary becomes unreachable (for example, due to a
+kubelet crash or a network partition between the node and the Kubernetes API
+server), the operator relies on the pod's `Ready` condition to decide that the
+primary is no longer serviceable. While the node is healthy the kubelet keeps
+that condition up to date from the readiness probe; once the node stops
+reporting, the Kubernetes node lifecycle controller is the one that flips the
+condition to `False` as soon as it declares the node `Unknown`.
+
+With stock kube-controller-manager settings, the transition is governed by
+`--node-monitor-grace-period` (default `40s` on Kubernetes 1.29-1.31, raised
+to `50s` in 1.32 and later): after that window the controller marks the node
+`Unknown` and, in the same monitoring pass, issues a patch per pod on that
+node to flip the `Ready` condition. In practice the operator observes the
+primary as unready about **40 to 55 seconds** after the node becomes
+unreachable (the grace period plus up to one `--node-monitor-period` poll,
+default `5s`). Managed Kubernetes distributions (GKE, EKS, AKS) may tune
+these values; consult the provider's documentation if the observed timing
+does not match. After that, the failover procedure starts (further gated by
+`.spec.failoverDelay`).
+
+The `Ready` condition flip is not subject to the rate limiters that throttle
+pod *eviction* during partial-zonal or large-cluster disruptions
+(`--node-eviction-rate`, `--secondary-node-eviction-rate`,
+`--unhealthy-zone-threshold`). The operator reacts to the condition flip as
+soon as the controller emits the patch, regardless of the zone or cluster-wide
+health state.
+
+Pod *eviction* (actual deletion from the unreachable node) is a separate
+mechanism, driven by `tolerationSeconds` on the
+`node.kubernetes.io/unreachable` `NoExecute` taint (`300s` by default). That
+timer does not hold up the operator's failover decision; CloudNativePG
+promotes a new primary as soon as the `Ready` condition flips. By that point
+the kubelet on the isolated node has already stopped the old PostgreSQL
+container locally: with the default
+`.spec.probes.liveness.isolationCheck.enabled: true`, the instance manager
+fails its own liveness probe once it can reach neither the API server nor
+the rest of the cluster, and the kubelet kills the container within
+approximately three probe periods (`~30s`). Full high availability
+(recreation of the old primary on a healthy node by the operator) is still
+gated on the taint-based eviction actually deleting the pod.
 
 ## Failover Quorum (Quorum-based Failover)
 
@@ -165,12 +212,13 @@ takes precedence over the `Cluster` spec option:
   `.spec.postgresql.synchronous.failoverQuorum` to `true`.
 - If the annotation evaluates to `"false"`, the feature is always disabled
 
-!!! Important
+:::info[Important]
     Because the annotation overrides the spec, we recommend that users of this
     experimental feature migrate to the native
     `.spec.postgresql.synchronous.failoverQuorum` option and remove the annotation
     from their manifests. The annotation is **deprecated** and will be removed in a
     future release.
+:::
 
 ### How it works
 
@@ -198,11 +246,12 @@ any replica to primary, and will wait for the situation to change.
 Users can force a promotion of a replica to primary through the
 `kubectl cnpg promote` command even if the quorum check is failing.
 
-!!! Warning
+:::warning
     Manual promotion should only be used as a last resort. Before proceeding,
     make sure you fully understand the risk of data loss and carefully consider the
     consequences of prioritizing the resumption of write workloads for your
     applications.
+:::
 
 An additional CRD is used to track the quorum state of the cluster. A `Cluster`
 with the quorum failover enabled will have a `FailoverQuorum` resource with the same
@@ -212,20 +261,22 @@ instance during its reconciliation loop, and read by the operator during quorum
 checks. It is used to track the latest known configuration of the synchronous
 replication.
 
-!!! Important
+:::info[Important]
     Users should not modify the `FailoverQuorum` resource directly. During
     PostgreSQL configuration changes, when it is not possible to determine the
     configuration, the `FailoverQuorum` resource will be reset, preventing any
     failover until the new configuration is applied.
+:::
 
 The `FailoverQuorum` resource works in conjunction with PostgreSQL synchronous
 replication.
 
-!!! Warning
+:::warning
     There is no guarantee that `COMMIT` operations returned to the
     client but that have not been performed synchronously, such as those made
     explicitly disabling synchronous replication with
     `SET synchronous_commit TO local`, will be present on a promoted replica.
+:::
 
 ### Quorum Failover Example Scenarios
 

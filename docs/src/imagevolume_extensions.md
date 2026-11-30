@@ -19,7 +19,7 @@ volume inside a running pod at a known filesystem path.
 If the extension requires one or more shared libraries to be pre-loaded at server
 start, you can add them via the [`shared_preload_libraries` option](postgresql_conf.md#shared-preload-libraries).
 Also, if your extension requires being created at the database level through
-the `CREATE EXTENSION` command, you can use the [`Database` resource’s declarative extension management](declarative_database_management.md/#managing-extensions-in-a-database)
+the `CREATE EXTENSION` command, you can use the [`Database` resource’s declarative extension management](declarative_database_management.md#managing-extensions-in-a-database)
 to ensure consistent, automated extension setup within your PostgreSQL databases.
 
 ## Benefits
@@ -47,7 +47,7 @@ Extension images must be built according to the
 To use image volume extensions with CloudNativePG, you need:
 
 - **PostgreSQL 18 or later**, with support for `extension_control_path`.
-- **Kubernetes 1.33**, with the `ImageVolume` feature gate enabled.
+- **Kubernetes 1.35** or later (1.33 and 1.34 with the `ImageVolume` feature gate enabled).
 - **Container runtime with `ImageVolume` support**:
     - `containerd` v2.1.0 or later, or
     - `CRI-O` v1.31 or later.
@@ -62,9 +62,10 @@ Extension images are defined in the `.spec.postgresql.extensions` stanza of a
 `Cluster` resource, which accepts an ordered list of extensions to be added to
 the PostgreSQL cluster.
 
-!!! Info
+:::info
     For field-level details, see the
-    [API reference for `ExtensionConfiguration`](cloudnative-pg.v1.md#postgresql-cnpg-io-v1-ExtensionConfiguration).
+    [API reference for `ExtensionConfiguration`](cloudnative-pg.v1.md#extensionconfiguration).
+:::
 
 Each image volume is mounted at `/extensions/<EXTENSION_NAME>`.
 
@@ -79,16 +80,18 @@ the `extensions` list, ensuring deterministic path resolution within
 PostgreSQL. This allows PostgreSQL to discover and load the extension without
 requiring manual configuration inside the pod.
 
-!!! Info
+:::info
     Depending on how your extension container images are built and their layout,
     you may need to adjust the default `extension_control_path` and
     `dynamic_library_path` values to match the image structure.
+:::
 
-!!! Important
+:::info[Important]
     If the extension image includes shared libraries, they must be compiled
     with the same PostgreSQL major version, operating system distribution, and CPU
     architecture as the PostgreSQL container image used by your cluster, to ensure
     compatibility and prevent runtime issues.
+:::
 
 ## How to add a new extension
 
@@ -101,12 +104,13 @@ Adding an extension to a database in CloudNativePG involves a few steps:
 3. Declare the extension in the `Database` resource where you want it
    installed, if the extension supports `CREATE EXTENSION`.
 
-!!! Warning
+:::warning
     Avoid making changes to extension images and PostgreSQL configuration
     settings (such as `shared_preload_libraries`) simultaneously.
     First, allow the pod to roll out with the new extension image, then update
     the PostgreSQL configuration.
     This limitation will be addressed in a future release of CloudNativePG.
+:::
 
 For illustration purposes, this guide uses a simple, fictitious extension named
 `foo` that supports `CREATE EXTENSION`.
@@ -133,20 +137,29 @@ spec:
 
 The `name` field is **mandatory** and **must be unique within the cluster**, as
 it determines the mount path (`/extensions/foo` in this example). It must
-consist of *lowercase alphanumeric characters or hyphens (`-`)* and must start
+consist of *lowercase alphanumeric characters, underscores (`_`) or hyphens (`-`)* and must start
 and end with an alphanumeric character.
+
+:::note
+Extension names containing underscores (e.g., `pg_ivm`) are converted to use
+hyphens (e.g., `pg-ivm`) for Kubernetes volume names to comply with RFC 1123
+DNS label requirements. Do not use extension names that become identical after
+sanitization (e.g., `pg_ivm` and `pg-ivm` both sanitize to `pg-ivm`). The
+webhook validation will prevent such conflicts.
+:::
 
 The `image` stanza follows the [Kubernetes `ImageVolume` API](https://kubernetes.io/docs/tasks/configure-pod-container/image-volumes/).
 The `reference` must point to a valid container registry path for the extension
 image.
 
-!!! Important
+:::info[Important]
     When a new extension is added to a running `Cluster`, CloudNativePG will
     automatically trigger a [rolling update](rolling_update.md) to attach the new
     image volume to each pod. Before adding a new extension in production,
     ensure you have thoroughly tested it in a staging environment to prevent
     configuration issues that could leave your PostgreSQL cluster in an unhealthy
     state.
+:::
 
 Once mounted, CloudNativePG will automatically configure PostgreSQL by appending:
 
@@ -156,7 +169,7 @@ Once mounted, CloudNativePG will automatically configure PostgreSQL by appending
 This ensures that the PostgreSQL container is ready to serve the `foo`
 extension when requested by a database, as described in the next section. The
 `CREATE EXTENSION foo` command, triggered automatically during the
-[reconciliation of the `Database` resource](declarative_database_management.md/#managing-extensions-in-a-database),
+[reconciliation of the `Database` resource](declarative_database_management.md#managing-extensions-in-a-database),
 will work without additional configuration, as PostgreSQL will locate:
 
 - the extension control file at `/extensions/foo/share/extension/foo.control`
@@ -309,11 +322,12 @@ CloudNativePG will set the `LD_LIBRARY_PATH` environment variable to include
 `/extensions/postgis/system`, allowing PostgreSQL to locate and load these
 system libraries at runtime.
 
-!!! Important
+:::info[Important]
     Since `ld_library_path` must be set when the PostgreSQL process starts,
     changing this value requires a **cluster restart** for the new value to take effect.
     CloudNativePG does not currently trigger this restart automatically; you will need to
     manually restart the cluster (e.g., using `cnpg restart`) after modifying `ld_library_path`.
+:::
 
 ## Image Specifications
 
@@ -329,7 +343,7 @@ Following this structure ensures that the extension will be automatically
 discoverable and usable by PostgreSQL within CloudNativePG without requiring
 manual configuration.
 
-!!! Important
+:::info[Important]
     We encourage PostgreSQL extension developers to publish OCI-compliant extension
     images following this layout as part of their artifact distribution, making
     their extensions easily consumable within Kubernetes environments.
@@ -338,6 +352,7 @@ manual configuration.
     be built using the distribution’s native packaging system (for example, using
     Debian or RPM packages). This approach ensures consistency, security, and
     compatibility with the PostgreSQL images used in your clusters.
+:::
 
 ## Caveats
 

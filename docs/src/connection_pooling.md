@@ -16,9 +16,10 @@ between your applications and a PostgreSQL service, for example, the `rw`
 service. It creates a separate, scalable, configurable, and highly available
 database access layer.
 
-!!! Warning
+:::warning
     CloudNativePG requires the `auth_dbname` feature in PgBouncer.
     Make sure to use a PgBouncer container image version **1.19 or higher**.
+:::
 
 ## Architecture
 
@@ -54,8 +55,15 @@ spec:
       default_pool_size: "10"
 ```
 
-!!! Important
+:::info[Important]
     The pooler name can't be the same as any cluster name in the same namespace.
+:::
+
+:::warning
+    The `spec.cluster` field is immutable after creation. To point a pooler at
+    a different `Cluster`, create a new `Pooler` resource instead of updating
+    an existing one.
+:::
 
 This example creates a `Pooler` resource called `pooler-example-rw`
 that's strictly associated with the Postgres `Cluster` resource called
@@ -69,19 +77,20 @@ configured with the [`session` pooling mode](https://www.pgbouncer.org/config.ht
 and accepting up to 1000 connections each. The default pool size is 10
 user/database pairs toward PostgreSQL.
 
-!!! Important
+:::info[Important]
     The `Pooler` resource sets only the `*` fallback database in PgBouncer. This setting means that
     that all parameters in the connection strings passed from the client are
     relayed to the PostgreSQL server. For details, see ["Section [databases]"
     in the PgBouncer documentation](https://www.pgbouncer.org/config.html#section-databases).
+:::
 
 CloudNativePG also creates a secret with the same name as the pooler containing
 the configuration files used with PgBouncer.
 
-!!! Seealso "API reference"
-    For details, see [`PgBouncerSpec`](cloudnative-pg.v1.md#postgresql-cnpg-io-v1-PgBouncerSpec)
+:::note[API reference]
+    For details, see [`PgBouncerSpec`](cloudnative-pg.v1.md#pgbouncerspec)
     in the API reference.
-
+:::
 
 ## Pooler resource lifecycle
 
@@ -93,16 +102,18 @@ The key point to understand is that the lifecycles of the `Cluster` and
 `Pooler` resources are independent. Deleting a cluster does not automatically
 remove its poolers, and deleting a pooler does not affect the cluster.
 
-!!! Info
+:::info
     Once you are familiar with how poolers work, you have complete flexibility
     in designing your architecture. You can run clusters without poolers, clusters
     with a single pooler, or clusters with multiple poolers (for example, one per
     application).
+:::
 
-!!! Important
+:::info[Important]
     When the operator itself is upgraded, pooler pods will also undergo a
     rolling upgrade. This ensures that the instance manager inside the pooler
     pods is upgraded consistently.
+:::
 
 ## Security
 
@@ -147,10 +158,11 @@ PgBouncer clients connecting to the PostgreSQL database.
 This built-in mechanism leverages PgBouncer’s `auth_dbname` (introduced in
 version 1.19), together with the `auth_user` and `auth_query` options.
 
-!!! Important
+:::info[Important]
     If you provide your own certificate secrets, the built-in integration is
     disabled. In that case, you are fully responsible for configuring and
     managing PgBouncer authentication.
+:::
 
 The built-in integration performs the following tasks:
 
@@ -186,7 +198,10 @@ GRANT CONNECT ON DATABASE postgres TO cnpg_pooler_pgbouncer;
 
 Create the lookup function for password verification. This function is created
 in the `postgres` database with `SECURITY DEFINER` privileges and is used by
-PgBouncer’s `auth_query` option:
+PgBouncer’s `auth_query` option. Because it runs as the function owner, its
+`search_path` is pinned to `pg_catalog, pg_temp` so that the function body
+cannot resolve operators or objects through a caller- or
+tenant-controlled `search_path`:
 
 ```sql
 CREATE OR REPLACE FUNCTION public.user_search(uname TEXT)
@@ -195,6 +210,13 @@ CREATE OR REPLACE FUNCTION public.user_search(uname TEXT)
   SET search_path = pg_catalog, pg_temp AS
   'SELECT usename, passwd FROM pg_catalog.pg_shadow WHERE usename=$1;';
 ```
+
+:::note
+Clusters created with an earlier version of CloudNativePG carry a
+`user_search` function without the pinned `search_path`. The operator
+recreates the function with the `SET search_path` clause automatically
+during reconciliation when the cluster is upgraded.
+:::
 
 Grant access to the schema holding the function, then restrict and grant
 permissions on the lookup function itself:
@@ -225,15 +247,38 @@ replicate similar behavior to the default setup.
 
 ## Pod templates
 
-You can take advantage of pod templates specification in the `template`
-section of a `Pooler` resource. For details, see
-[`PoolerSpec`](cloudnative-pg.v1.md#postgresql-cnpg-io-v1-PoolerSpec) in the API reference.
 
-Using templates, you can configure pods as you like, including fine control
-over affinity and anti-affinity rules for pods and nodes. By default,
-containers use images from `ghcr.io/cloudnative-pg/pgbouncer`.
+The `Pooler` resource allows you to customize the underlying pods via the
+`template` section. This provides full access to the Kubernetes `PodSpec` for
+advanced configurations like scheduling constraints, custom security contexts,
+or resource overrides.
 
-This example shows `Pooler` specifying `PodAntiAffinity``:
+For a complete list of supported fields, see the
+[`PoolerSpec`](cloudnative-pg.v1.md#poolerspec) API reference.
+
+### Key requirements
+
+- **The `pgbouncer` container name:** When overriding container settings (like
+  images or resources), the name of the container **must** be set to
+  `pgbouncer`. The operator looks for this specific name to manage the
+  PgBouncer process.
+
+- **Mandatory `containers` field:** Since `template` follows the standard
+  Kubernetes `PodSpec` schema, the `containers` field is mandatory.
+
+- If you aren't modifying container-level settings, you must set it to an empty
+  array: `containers: []`.
+
+- If the `containers` field is missing, the API server will throw a
+  `ValidationError`.
+
+### Examples
+
+#### High availability with pod anti-affinity
+
+This configuration uses `podAntiAffinity` to ensure that PgBouncer pods are
+distributed across different nodes, preventing a single node failure from
+taking down the entire pool.
 
 ```yaml
 apiVersion: postgresql.cnpg.io/v1
@@ -264,15 +309,10 @@ spec:
             topologyKey: "kubernetes.io/hostname"
 ```
 
-!!! Note
-    Explicitly set `.spec.template.spec.containers` to `[]` when not modified,
-    as it's a required field for a `PodSpec`. If `.spec.template.spec.containers`
-    isn't set, the Kubernetes api-server returns the following error when trying to
-    apply the manifest:`error validating "pooler.yaml": error validating data:
-    ValidationError(Pooler.spec.template.spec): missing required field
-    "containers"`
+#### Custom image and resource limits
 
-This example sets resources and changes the used image:
+You can specify a custom image and define resource requests/limits. Note that
+the container name is explicitly set to `pgbouncer`.
 
 ```yaml
 apiVersion: postgresql.cnpg.io/v1
@@ -291,6 +331,7 @@ spec:
         app: pooler
     spec:
       containers:
+        # This name MUST be "pgbouncer"
         - name: pgbouncer
           image: my-pgbouncer:latest
           resources:
@@ -338,9 +379,10 @@ The operator by default adds a `ServicePort` with the following data:
     targetPort: pgbouncer
 ```
 
-!!! Warning
+:::warning
     Specifying a `ServicePort` with the name `pgbouncer` or the port `5432`  will prevent the default `ServicePort` from being added.
     This because `ServicePort` entries with the same `name` or `port` are not allowed on Kubernetes and result in errors.
+:::
 
 ## High availability (HA)
 
@@ -351,20 +393,23 @@ which then manages and reuses connections toward the underlying server (if
 using the `rw` service) or servers (if using the `ro` service with multiple
 replicas).
 
-!!! Warning
+:::warning
     If your infrastructure spans multiple availability zones with high latency
     across them, be aware of network hops. Consider, for example, the case of your
     application running in zone 2, connecting to PgBouncer running in zone 3, and
     pointing to the PostgreSQL primary in zone 1.
+:::
 
 ## PgBouncer configuration options
 
 The operator manages most of the [configuration options for PgBouncer](https://www.pgbouncer.org/config.html),
 allowing you to modify only a subset of them.
 
-!!! Warning
-    You are responsible for correctly setting the value of each option, as the
-    operator doesn't validate them.
+:::warning
+The operator passes these settings directly to PgBouncer without validation.
+To prevent configuration errors or crash loops, ensure each parameter is
+supported by your specific PgBouncer image version.
+:::
 
 These are the PgBouncer options you can customize, with links to the PgBouncer
 documentation for each parameter. Unless stated otherwise, the default values
@@ -376,7 +421,9 @@ are the ones directly set by PgBouncer.
 - [`cancel_wait_timeout`](https://www.pgbouncer.org/config.html#cancel_wait_timeout)
 - [`client_idle_timeout`](https://www.pgbouncer.org/config.html#client_idle_timeout)
 - [`client_login_timeout`](https://www.pgbouncer.org/config.html#client_login_timeout)
+- [`client_tls_ciphers`](https://www.pgbouncer.org/config.html#client_tls_ciphers)
 - [`client_tls_sslmode`](https://www.pgbouncer.org/config.html#client_tls_sslmode)
+- [`client_tls13_ciphers`](https://www.pgbouncer.org/config.html#client_tls13_ciphers) (1.25+)
 - [`default_pool_size`](https://www.pgbouncer.org/config.html#default_pool_size)
 - [`disable_pqexec`](https://www.pgbouncer.org/config.html#disable_pqexec)
 - [`dns_max_ttl`](https://www.pgbouncer.org/config.html#dns_max_ttl)
@@ -414,6 +461,7 @@ are the ones directly set by PgBouncer.
 - [`server_reset_query_always`](https://www.pgbouncer.org/config.html#server_reset_query_always)
 - [`server_round_robin`](https://www.pgbouncer.org/config.html#server_round_robin)
 - [`server_tls_ciphers`](https://www.pgbouncer.org/config.html#server_tls_ciphers)
+- [`server_tls13_ciphers`](https://www.pgbouncer.org/config.html#server_tls13_ciphers) (1.25+)
 - [`server_tls_protocols`](https://www.pgbouncer.org/config.html#server_tls_protocols)
 - [`server_tls_sslmode`](https://www.pgbouncer.org/config.html#server_tls_sslmode)
 - [`stats_period`](https://www.pgbouncer.org/config.html#stats_period)
@@ -435,11 +483,12 @@ The operator reacts to the changes in the pooler specification, and every
 PgBouncer instance reloads the updated configuration without disrupting the
 service.
 
-!!! Warning
+:::warning
     Every PgBouncer pod has the same configuration, aligned
     with the parameters in the specification. A mistake in these
     parameters might disrupt the operability of the whole pooler.
     The operator doesn't validate the value of any option.
+:::
 
 ## Monitoring
 
@@ -455,10 +504,11 @@ Like the CloudNativePG instance, the exporter runs on port
 `9127` of each pod running PgBouncer and also provides metrics related to the
 Go runtime (with the prefix `go_*`).
 
-!!! Info
+:::info
     You can inspect the exported metrics on a pod running PgBouncer. For instructions, see
-    [How to inspect the exported metrics](monitoring.md/#how-to-inspect-the-exported-metrics).
+    [How to inspect the exported metrics](monitoring.md#how-to-inspect-the-exported-metrics).
     Make sure that you use the correct IP and the `9127` port.
+:::
 
 This example shows the output for `cnpg_pgbouncer` metrics:
 
@@ -621,8 +671,9 @@ cnpg_pgbouncer_stats_total_xact_count{database="pgbouncer"} 15
 cnpg_pgbouncer_stats_total_xact_time{database="pgbouncer"} 0
 ```
 
-!!! Info
+:::info
     For a better understanding of the metrics please refer to the PgBouncer documentation.
+:::
 
 As for clusters, a specific pooler can be monitored using the
 [Prometheus operator's](https://github.com/prometheus-operator/prometheus-operator)
@@ -645,9 +696,10 @@ spec:
 
 ### Deprecation of Automatic `PodMonitor` Creation
 
-!!!warning "Feature Deprecation Notice"
+:::warning[Feature Deprecation Notice]
     The `.spec.monitoring.enablePodMonitor` field in the `Pooler` resource is
     now deprecated and will be removed in a future version of the operator.
+:::
 
 If you are currently using this feature, we strongly recommend you either
 remove or set `.spec.monitoring.enablePodMonitor` to `false` and manually
@@ -691,9 +743,10 @@ When the `paused` option is reset to `false`, the operator invokes the
 `RESUME` command in PgBouncer, reopening the taps toward the PostgreSQL
 service defined in the `Pooler` resource.
 
-!!! Seealso "PAUSE"
+:::note[PAUSE]
     For more information, see
     [`PAUSE` in the PgBouncer documentation](https://www.pgbouncer.org/usage.html#pause-db).
+:::
 
 ### Automatic pause during switchover/failover
 
@@ -798,8 +851,9 @@ settings, the `databases` section, and the `users` section. Also, considering
 the specific use case for the single PostgreSQL cluster, the adopted criteria
 is to explicitly list the options that can be configured by users.
 
-!!! Note
+:::note
     The adopted solution likely addresses the majority of
     use cases. It leaves room for the future implementation of a separate
     operator for PgBouncer to complete the gamma with more advanced and customized
     scenarios.
+:::

@@ -30,6 +30,10 @@ import (
 	"github.com/xataio/xata-cnpg/pkg/specs"
 	"github.com/xataio/xata-cnpg/pkg/utils"
 	"github.com/xataio/xata-cnpg/tests"
+	clusterasserts "github.com/xataio/xata-cnpg/tests/internal/asserts/cluster"
+	pgasserts "github.com/xataio/xata-cnpg/tests/internal/asserts/postgres"
+	replicationasserts "github.com/xataio/xata-cnpg/tests/internal/asserts/replication"
+	"github.com/xataio/xata-cnpg/tests/internal/resources"
 	"github.com/xataio/xata-cnpg/tests/utils/clusterutils"
 	"github.com/xataio/xata-cnpg/tests/utils/exec"
 	podutils "github.com/xataio/xata-cnpg/tests/utils/pods"
@@ -66,14 +70,14 @@ var _ = Describe("PGDATA Corruption", Label(tests.LabelRecovery), Ordered, func(
 		tableName := "test_pg_data_corruption"
 		clusterName, err := yaml.GetResourceNameFromYAML(env.Scheme, sampleFile)
 		Expect(err).ToNot(HaveOccurred())
-		AssertCreateCluster(namespace, clusterName, sampleFile, env)
-		tableLocator := TableLocator{
+		clusterasserts.AssertCreateCluster(env, testTimeouts, namespace, clusterName, sampleFile)
+		tableLocator := pgasserts.TableLocator{
 			Namespace:    namespace,
 			ClusterName:  clusterName,
 			DatabaseName: postgres.AppDBName,
 			TableName:    tableName,
 		}
-		AssertCreateTestData(env, tableLocator)
+		pgasserts.AssertCreateTestData(env, tableLocator)
 
 		By("gathering current primary pod and pvc", func() {
 			oldPrimaryPod, err := clusterutils.GetPrimary(env.Ctx, env.Client, namespace, clusterName)
@@ -135,6 +139,14 @@ var _ = Describe("PGDATA Corruption", Label(tests.LabelRecovery), Ordered, func(
 		})
 
 		By("removing the old primary pod and its pvc", func() {
+			// Capture existing pod UIDs before deletion
+			existingPods, err := clusterutils.ListPods(env.Ctx, env.Client, namespace, clusterName)
+			Expect(err).ToNot(HaveOccurred())
+			existingPodUIDs := make(map[types.UID]bool, len(existingPods.Items))
+			for _, pod := range existingPods.Items {
+				existingPodUIDs[pod.UID] = true
+			}
+
 			// Check if walStorage is enabled
 			walStorageEnabled, err := storage.IsWalStorageEnabled(
 				env.Ctx, env.Client,
@@ -185,36 +197,34 @@ var _ = Describe("PGDATA Corruption", Label(tests.LabelRecovery), Ordered, func(
 				err := env.Client.Get(env.Ctx, namespacedName, &corev1.Pod{})
 				return apierrs.IsNotFound(err)
 			}, 300).Should(BeTrue())
-		})
 
-		By("verifying new pod should join as standby", func() {
-			newPodName := clusterName + "-4"
-			newPodNamespacedName := types.NamespacedName{
-				Namespace: namespace,
-				Name:      newPodName,
-			}
-			Eventually(func() (bool, error) {
-				pod := corev1.Pod{}
-				err := env.Client.Get(env.Ctx, newPodNamespacedName, &pod)
-				if err != nil {
-					return false, err
-				}
-				if utils.IsPodActive(pod) && utils.IsPodReady(pod) && specs.IsPodStandby(pod) {
-					return true, nil
-				}
-				return false, nil
-			}, 300).Should(BeTrue())
+			By("verifying new pod should join as standby", func() {
+				Eventually(func() (bool, error) {
+					podList, err := clusterutils.ListPods(env.Ctx, env.Client, namespace, clusterName)
+					if err != nil {
+						return false, err
+					}
+					// Find a pod that wasn't in the list before deletion and is now a ready standby
+					for _, pod := range podList.Items {
+						if !existingPodUIDs[pod.UID] && utils.IsPodActive(pod) &&
+							utils.IsPodReady(pod) && specs.IsPodStandby(pod) {
+							return true, nil
+						}
+					}
+					return false, nil
+				}, 300).Should(BeTrue())
+			})
 		})
-		AssertClusterIsReady(namespace, clusterName, testTimeouts[testsUtils.ClusterIsReadyQuick], env)
-		AssertDataExpectedCount(env, tableLocator, 2)
-		AssertClusterStandbysAreStreaming(namespace, clusterName, 140)
+		clusterasserts.AssertClusterIsReady(env, namespace, clusterName, testTimeouts[testsUtils.ClusterIsReadyQuick])
+		pgasserts.AssertDataExpectedCount(env, tableLocator, 2)
+		replicationasserts.AssertClusterStandbysAreStreaming(env, namespace, clusterName, 140)
 	}
 
 	Context("plain cluster", func() {
 		It("can recover cluster after pgdata corruption on primary", func() {
 			const sampleFile = fixturesDir + "/pg_data_corruption/cluster-pg-data-corruption.yaml.template"
 			DeferCleanup(func() {
-				_ = DeleteResourcesFromFile(namespace, sampleFile)
+				_ = resources.DeleteResourcesFromFile(env, namespace, sampleFile)
 			})
 			testDataCorruption(namespace, sampleFile)
 		})
@@ -224,7 +234,7 @@ var _ = Describe("PGDATA Corruption", Label(tests.LabelRecovery), Ordered, func(
 		It("can recover cluster after pgdata corruption on primary", func() {
 			const sampleFile = fixturesDir + "/pg_data_corruption/cluster-pg-data-corruption-no-slots.yaml.template"
 			DeferCleanup(func() {
-				_ = DeleteResourcesFromFile(namespace, sampleFile)
+				_ = resources.DeleteResourcesFromFile(env, namespace, sampleFile)
 			})
 			testDataCorruption(namespace, sampleFile)
 		})
@@ -234,7 +244,7 @@ var _ = Describe("PGDATA Corruption", Label(tests.LabelRecovery), Ordered, func(
 		It("can recover cluster after pgdata corruption on primary", func() {
 			const sampleFile = fixturesDir + "/pg_data_corruption/cluster-pg-data-corruption-roles.yaml.template"
 			DeferCleanup(func() {
-				_ = DeleteResourcesFromFile(namespace, sampleFile)
+				_ = resources.DeleteResourcesFromFile(env, namespace, sampleFile)
 			})
 			testDataCorruption(namespace, sampleFile)
 		})

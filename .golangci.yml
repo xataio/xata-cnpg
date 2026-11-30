@@ -60,6 +60,10 @@ linters:
         - "^patch$"
         - "^update$"
         - "^delete$"
+        # XATA: label and annotation values, and the pgbackrest "backup"
+        # subcommand, recur across the fork's controllers and tests.
+        - "^true$"
+        - "^backup$"
     gomoddirectives:
       # The tests/ module uses a local replace to point at the parent module
       # one directory up because it depends on unreleased operator code

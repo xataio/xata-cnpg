@@ -24,8 +24,10 @@ type RoleConfigurationApplyConfiguration struct {
 	Comment *string `json:"comment,omitempty"`
 	// Ensure the role is `present` or `absent` - defaults to "present"
 	Ensure *apiv1.EnsureOption `json:"ensure,omitempty"`
-	// Secret containing the password of the role (if present)
-	// If null, the password will be ignored unless DisablePassword is set
+	// Secret containing the password of the role (if present).
+	// If null, the password will be ignored unless DisablePassword is set.
+	// When set, the secret must follow the `kubernetes.io/basic-auth` format
+	// and contain both a `username` and a `password` field.
 	PasswordSecret *corev1.LocalObjectReferenceApplyConfiguration `json:"passwordSecret,omitempty"`
 	// If the role can log in, this specifies how many concurrent
 	// connections the role can make. `-1` (the default) means no limit.

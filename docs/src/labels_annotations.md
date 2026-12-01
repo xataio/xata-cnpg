@@ -12,10 +12,11 @@ information or relationship between them. However, such resources and objects
 can be linked together and put in relationship through *labels* and
 *annotations*.
 
-!!! info
+:::info
     For more information, see the Kubernetes documentation on
     [annotations](https://kubernetes.io/docs/concepts/overview/working-with-objects/annotations/) and
     [labels](https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/).
+:::
 
 In brief:
 
@@ -29,9 +30,10 @@ in your CloudNativePG deployments. Then you need to configure the operator
 so that when you define these labels or annotations in a cluster's metadata,
 they're inherited by all resources created by it (including pods).
 
-!!! Note
+:::note
     Label and annotation inheritance is the technique adopted by CloudNativePG
     instead of alternative approaches such as pod templates.
+:::
 
 ## Predefined labels
 
@@ -100,15 +102,21 @@ This label is available only on `VolumeSnapshot` resources.
   default users created by CloudNativePG (typically `postgres` and `app`).
 
 `role` - **deprecated**
-:  Whether the instance running in a pod is a `primary` or a `replica`.
-   This label is deprecated, you should use `cnpg.io/instanceRole` instead.
+:  Role of the instance running in a pod: `primary`, `replica`, or
+   `unhealthy`. The `unhealthy` value is transient: the operator sets
+   it on the old primary during a failover or switchover and clears it
+   automatically once the transition completes. This label is deprecated,
+   you should use `cnpg.io/instanceRole` instead.
 
 `cnpg.io/scheduled-backup`
 :  When available, name of the `ScheduledBackup` resource that created a given
    `Backup` object.
 
 `cnpg.io/instanceRole`
-: Whether the instance running in a pod is a `primary` or a `replica`.
+: Role of the instance running in a pod: `primary`, `replica`, or
+  `unhealthy`. The `unhealthy` value is transient: the operator sets
+  it on the old primary during a failover or switchover and clears it
+  automatically once the transition completes.
 
 `app.kubernetes.io/managed-by`
 : Name of the manager. It will always be `cloudnative-pg`.
@@ -201,6 +209,13 @@ CloudNativePG manages the following predefined annotations:
     auto-paused poolers are resumed by the operator.
     See [Automatic pause during switchover/failover](connection_pooling.md#automatic-pause-during-switchoverfailover)
     for details.
+`cnpg.io/passwordPassthrough`
+:   When set to `enabled` on a basic-auth `Secret` consumed by the
+    operator (superuser, application user, or a managed-role password
+    secret), the operator forwards the password value verbatim in the
+    `CREATE`/`ALTER ROLE` statement instead of SCRAM-SHA-256 encoding
+    it operator-side. PostgreSQL then encodes the value according to its
+    own `password_encryption` setting. See [Opting out of operator-side encoding](declarative_role_management.md#opting-out-of-operator-side-encoding).
 
 `cnpg.io/pgControldata`
 :   Output of the `pg_controldata` command. This annotation replaces the old,
@@ -212,10 +227,19 @@ CloudNativePG manages the following predefined annotations:
 `cnpg.io/podPatch`
 :   Annotation can be applied on a `Cluster` resource.
 
-    When set to JSON-patch formatted patch, the patch will be applied on the instance Pods.
+    When set to a JSON-patch formatted patch, the patch will be applied to the
+    instance Pods. The patch can modify any field of the Pod specification,
+    including security-sensitive fields. The operator validates only that the
+    patch is syntactically correct and applicable.
+
+    As with all Cluster fields that affect Pod specifications, enforcement of
+    security constraints is delegated to the Kubernetes admission control chain.
+    See the
+    [Trust Model and Security Boundaries](security.md#trust-model-and-security-boundaries)
+    section for details.
 
     **⚠️ WARNING:** This feature may introduce discrepancies between the
-    operator’s expectations and Kubernetes behavior. Use with caution and only as a
+    operator's expectations and Kubernetes behavior. Use with caution and only as a
     last resort.
 
     **IMPORTANT**: adding or changing this annotation won't trigger a rolling deployment
@@ -302,11 +326,12 @@ The following continues from that example and limits it to the following:
 - Annotations: `categories`
 - Labels: `app`, `environment`, and `workload`
 
-!!! Note
+:::note
     Feel free to select the names that most suit your context for both
     annotations and labels. You can also use wildcards
     in naming and adopt strategies like using `mycompany/*` for all labels
     or setting annotations starting with `mycompany/` to be inherited.
+:::
 
 ## Defining cluster's metadata
 

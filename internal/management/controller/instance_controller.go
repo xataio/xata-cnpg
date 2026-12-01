@@ -40,7 +40,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -64,6 +63,7 @@ import (
 	externalcluster "github.com/xataio/xata-cnpg/pkg/reconciler/replicaclusterswitch"
 	clusterstatus "github.com/xataio/xata-cnpg/pkg/resources/status"
 	"github.com/xataio/xata-cnpg/pkg/system"
+	cnpgutils "github.com/xataio/xata-cnpg/pkg/utils"
 )
 
 const (
@@ -368,6 +368,10 @@ func (r *InstanceReconciler) Reconcile(
 
 	if err := r.reconcilePgbouncerAuthUser(ctx, postgresDB, cluster); err != nil {
 		return reconcile.Result{}, fmt.Errorf("cannot reconcile pgbouncer integration: %w", err)
+	}
+
+	if err := r.reconcileMetricsExporterAuthUser(ctx, postgresDB); err != nil {
+		return reconcile.Result{}, fmt.Errorf("cannot reconcile metrics exporter integration: %w", err)
 	}
 
 	// Reconcile postgresql.auto.conf file permissions (< PG 17)
@@ -782,6 +786,17 @@ func (r *InstanceReconciler) reconcileExtensions(
 		// a DDL when it is not really needed.
 
 		if !extension.SkipCreateExtension && extensionIsUsed && !extensionIsInstalled {
+			// The pool pins search_path with pg_catalog first. Under that pin a
+			// relocatable extension without an explicit SCHEMA targets pg_catalog,
+			// where object creation is denied ("System catalog modifications are
+			// currently disallowed"), so CREATE EXTENSION would fail. Set the
+			// standard "$user", public resolution for the statement so the
+			// extension lands in the user-data schema, matching pre-pin behavior.
+			// SET LOCAL is reverted at COMMIT, so the connection returns to the
+			// pool with the pinned search_path.
+			if _, err = tx.Exec(`SET LOCAL search_path TO "$user", public`); err != nil {
+				break
+			}
 			_, err = tx.Exec(fmt.Sprintf("CREATE EXTENSION %s", extension.Name))
 		} else if !extensionIsUsed && extensionIsInstalled {
 			_, err = tx.Exec(fmt.Sprintf("DROP EXTENSION %s", extension.Name))
@@ -966,6 +981,43 @@ func listUserSearchFunctionOverloads(ctx context.Context, tx *sql.Tx) ([]string,
 	return overloads, nil
 }
 
+// reconcileMetricsExporterAuthUser ensures the dedicated cnpg_metrics_exporter
+// PostgreSQL role exists and has pg_monitor granted. This role is used by the
+// metrics exporter instead of the postgres superuser so that session_user is
+// never a superuser and RESET ROLE has no escalation effect.
+func (r *InstanceReconciler) reconcileMetricsExporterAuthUser(
+	ctx context.Context,
+	db *sql.DB,
+) error {
+	ok, err := r.instance.IsPrimary()
+	if err != nil {
+		return fmt.Errorf("unable to check if instance is primary: %w", err)
+	}
+	if !ok {
+		return nil
+	}
+	return setupMetricsExporterRole(ctx, db)
+}
+
+// setupMetricsExporterRole opens a transaction and delegates to the shared
+// helper that creates or repairs the cnpg_metrics_exporter role.
+func setupMetricsExporterRole(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		// This is a no-op when the transaction is committed
+		_ = tx.Rollback()
+	}()
+
+	if err := postgresManagement.SetupMetricsExporterRole(ctx, tx); err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}
+
 // reconcileClusterRoleWithoutDB updates this instance's configuration files
 // according to the role written in the cluster status
 func (r *InstanceReconciler) reconcileClusterRoleWithoutDB(
@@ -1123,8 +1175,13 @@ func (r *InstanceReconciler) reconcileInstance(cluster *apiv1.Cluster) {
 			return false
 		}
 
-		isPrimary, _ := r.instance.IsPrimary()
-		return isPrimary
+		// Check if this pod was the primary before the transition started.
+		// We use CurrentPrimary instead of IsPrimary() because IsPrimary()
+		// checks for the absence of standby.signal, which gets created during
+		// the transition by RefreshReplicaConfiguration(). Using CurrentPrimary
+		// keeps the sentinel true throughout the transition, allowing retries
+		// if the status update fails due to optimistic locking conflicts.
+		return cluster.Status.CurrentPrimary == r.instance.GetPodName()
 	}
 
 	r.instance.PgCtlTimeoutForPromotion = cluster.GetPgCtlTimeoutForPromotion()
@@ -1145,7 +1202,7 @@ func (r *InstanceReconciler) reconcilePostgreSQLAutoConfFilePermissions(ctx cont
 		return
 	}
 
-	if version.Major >= 17 {
+	if version.Major() >= 17 {
 		// PostgreSQL 17 and newer versions allow preventing ALTER SYSTEM
 		// usages using a GUC. We don't need to do anything on the file
 		// system side.
@@ -1196,7 +1253,7 @@ func (r *InstanceReconciler) ensureSuperuserTimeoutProtection(ctx context.Contex
 	if err != nil {
 		return fmt.Errorf("getting postgres version: %w", err)
 	}
-	if version.Major >= 17 {
+	if version.Major() >= 17 {
 		params = append(params, "transaction_timeout")
 	}
 
@@ -1344,12 +1401,22 @@ func (r *InstanceReconciler) processConfigReloadAndManageRestart(ctx context.Con
 		return nil
 	}
 
-	// if there is a pending restart, the instance is a primary and
-	// the restart is due to a decrease of sensible parameters,
-	// we will need to restart the primary instance in place
+	// if there is a pending restart, the instance is a primary (or the designated
+	// primary in a replica cluster) and the restart is due to a decrease of sensible
+	// parameters, we will need to restart the primary instance in place
 	phase := apiv1.PhaseApplyingConfiguration
 	phaseReason := "PostgreSQL configuration changed"
-	if status.IsPrimary && status.PendingRestartForDecrease {
+
+	// In a replica cluster, the designated primary acts as the local primary.
+	// It should handle hot-standby sensitive parameter decreases the same way
+	// a real primary would, triggering an in-place restart.
+	isDesignatedPrimary := cluster.IsReplica() &&
+		cluster.Status.CurrentPrimary == r.instance.GetPodName()
+	// Determine the local acting primary instance in cluster, which is either
+	// the real primary or a designated primary
+	isActingPrimary := status.IsPrimary || isDesignatedPrimary
+
+	if isActingPrimary && status.PendingRestartForDecrease {
 		if cluster.GetPrimaryUpdateStrategy() == apiv1.PrimaryUpdateStrategyUnsupervised {
 			return r.triggerRestartForDecrease(ctx, cluster)
 		}
@@ -1362,7 +1429,7 @@ func (r *InstanceReconciler) processConfigReloadAndManageRestart(ctx context.Con
 	}
 	if phase == apiv1.PhaseApplyingConfiguration &&
 		(cluster.Status.Phase == apiv1.PhaseApplyingConfiguration ||
-			(status.IsPrimary && cluster.Spec.Instances > 1)) {
+			(isActingPrimary && cluster.Spec.Instances > 1)) {
 		// I'm not the first instance spotting the configuration
 		// change, everything is fine and there is no need to signal
 		// the operator again.
@@ -1494,7 +1561,8 @@ func (r *InstanceReconciler) reconcileDesignatedPrimary(
 	cluster *apiv1.Cluster,
 ) (changed bool, err error) {
 	// If I'm already the current designated primary everything is ok.
-	if cluster.Status.CurrentPrimary == r.instance.GetPodName() && !r.instance.RequiresDesignatedPrimaryTransition {
+	if cluster.Status.CurrentPrimary == r.instance.GetPodName() &&
+		!r.instance.RequiresDesignatedPrimaryTransition {
 		return false, nil
 	}
 
@@ -1507,25 +1575,17 @@ func (r *InstanceReconciler) reconcileDesignatedPrimary(
 	// I'm the primary, need to inform the operator
 	log.FromContext(ctx).Info("Setting myself as the current designated primary")
 
-	return changed, retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		var livingCluster apiv1.Cluster
+	cluster.Status.CurrentPrimary = r.instance.GetPodName()
+	cluster.Status.CurrentPrimaryTimestamp = pgTime.GetCurrentTimestamp()
+	if r.instance.RequiresDesignatedPrimaryTransition {
+		externalcluster.SetDesignatedPrimaryTransitionCompleted(cluster)
+	}
 
-		err := r.client.Get(ctx, client.ObjectKeyFromObject(cluster), &livingCluster)
-		if err != nil {
-			return err
-		}
+	if err := r.client.Status().Update(ctx, cluster); err != nil {
+		return changed, err
+	}
 
-		updatedCluster := livingCluster.DeepCopy()
-		updatedCluster.Status.CurrentPrimary = r.instance.GetPodName()
-		updatedCluster.Status.CurrentPrimaryTimestamp = pgTime.GetCurrentTimestamp()
-		if r.instance.RequiresDesignatedPrimaryTransition {
-			externalcluster.SetDesignatedPrimaryTransitionCompleted(updatedCluster)
-		}
-
-		cluster.Status = updatedCluster.Status
-
-		return r.client.Status().Update(ctx, updatedCluster)
-	})
+	return changed, nil
 }
 
 // waitForWalReceiverDown wait until the wal receiver is down, and it's used
@@ -1570,16 +1630,8 @@ func (r *InstanceReconciler) refreshCredentialsFromSecret(
 		return err
 	}
 
-	if cluster.GetEnableSuperuserAccess() {
-		err = r.reconcileUser(ctx, "postgres", cluster.GetSuperuserSecretName(), db)
-		if err != nil {
-			return err
-		}
-	} else {
-		err = postgresutils.DisableSuperuserPassword(db)
-		if err != nil {
-			return err
-		}
+	if err = r.reconcileSuperuserPassword(ctx, cluster, db); err != nil {
+		return err
 	}
 
 	if cluster.ShouldCreateApplicationDatabase() {
@@ -1588,6 +1640,30 @@ func (r *InstanceReconciler) refreshCredentialsFromSecret(
 			return err
 		}
 	}
+
+	return nil
+}
+
+// reconcileSuperuserPassword applies or disables the `postgres` superuser
+// password according to the cluster configuration.
+func (r *InstanceReconciler) reconcileSuperuserPassword(
+	ctx context.Context,
+	cluster *apiv1.Cluster,
+	db *sql.DB,
+) error {
+	if cluster.GetEnableSuperuserAccess() {
+		return r.reconcileUser(ctx, "postgres", cluster.GetSuperuserSecretName(), db)
+	}
+
+	if err := postgresutils.DisableSuperuserPassword(db); err != nil {
+		return err
+	}
+
+	// Invalidate the cached resource version of the superuser secret. The secret
+	// is left untouched while access is disabled, so without this its resource
+	// version would still match the cache on re-enable and reconcileUser would
+	// skip re-applying the password, leaving the user locked out (see #9721).
+	delete(r.secretVersions, cluster.GetSuperuserSecretName())
 
 	return nil
 }
@@ -1619,7 +1695,13 @@ func (r *InstanceReconciler) reconcileUser(ctx context.Context, username string,
 		return fmt.Errorf("wrong username '%v' in secret, expected '%v'", usernameFromSecret, username)
 	}
 
-	err = postgresutils.SetUserPassword(username, password, db)
+	err = postgresutils.SetUserPassword(
+		ctx,
+		username,
+		password,
+		cnpgutils.IsPasswordPassthroughEnabled(&secret.ObjectMeta),
+		db,
+	)
 	if err != nil {
 		return err
 	}

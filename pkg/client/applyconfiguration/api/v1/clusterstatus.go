@@ -18,6 +18,11 @@ type ClusterStatusApplyConfiguration struct {
 	Instances *int `json:"instances,omitempty"`
 	// The total number of ready instances in the cluster. It is equal to the number of ready instance pods.
 	ReadyInstances *int `json:"readyInstances,omitempty"`
+	// Selector is the serialized form of the label selector that identifies
+	// the pods managed by this cluster. Populated by the operator and exposed
+	// through the scale sub-resource so an autoscaler (such as HPA or VPA)
+	// can discover the managed instance pods.
+	Selector *string `json:"selector,omitempty"`
 	// InstancesStatus indicates in which status the instances are
 	InstancesStatus map[apiv1.PodStatus][]string `json:"instancesStatus,omitempty"`
 	// The reported state of the instances during the last reconciliation loop
@@ -158,6 +163,14 @@ func (b *ClusterStatusApplyConfiguration) WithInstances(value int) *ClusterStatu
 // If called multiple times, the ReadyInstances field is set to the value of the last call.
 func (b *ClusterStatusApplyConfiguration) WithReadyInstances(value int) *ClusterStatusApplyConfiguration {
 	b.ReadyInstances = &value
+	return b
+}
+
+// WithSelector sets the Selector field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Selector field is set to the value of the last call.
+func (b *ClusterStatusApplyConfiguration) WithSelector(value string) *ClusterStatusApplyConfiguration {
+	b.Selector = &value
 	return b
 }
 

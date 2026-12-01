@@ -19,22 +19,25 @@ to change the default behavior, such as:
 By default, the operator is installed in the `cnpg-system`
 namespace as a Kubernetes `Deployment` called `cnpg-controller-manager`.
 
-!!! Note
+:::note
     In the examples below we assume the default name and namespace for the operator deployment.
+:::
 
 The behavior of the operator can be customized through a `ConfigMap`/`Secret` that
 is located in the same namespace of the operator deployment and with
 `cnpg-controller-manager-config` as the name.
 
-!!! Important
+:::info[Important]
     Any change to the config's `ConfigMap`/`Secret` will not be automatically
     detected by the operator, - and as such, it needs to be reloaded (see below).
     Moreover, changes only apply to the resources created after the configuration
     is reloaded.
+:::
 
-!!! Important
+:::info[Important]
     The operator first processes the ConfigMap values and then the Secret’s, in this order.
     As a result, if a parameter is defined in both places, the one in the Secret will be used.
+:::
 
 ## Available options
 
@@ -45,8 +48,9 @@ Name | Description
 `CERTIFICATE_DURATION` | Determines the lifetime of the generated certificates in days. Default is 90.
 `CLUSTERS_ROLLOUT_DELAY` | The duration (in seconds) to wait between the roll-outs of different clusters during an operator upgrade. This setting controls the timing of upgrades across clusters, spreading them out to reduce system impact. The default value is `0` which means no delay between PostgreSQL cluster upgrades.
 `CREATE_ANY_SERVICE` | When set to `true`, will create `-any` service for the cluster. Default is `false`
+`DRAIN_TAINTS` | Specifies the taint keys that should be interpreted as indicators of node drain. By default, it includes the taints commonly applied by [kubectl](https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/), [Cluster Autoscaler](https://github.com/kubernetes/autoscaler), and [Karpenter](https://github.com/aws/karpenter-provider-aws): `node.kubernetes.io/unschedulable`, `ToBeDeletedByClusterAutoscaler`, `karpenter.sh/disrupted`, `karpenter.sh/disruption`.
 `ENABLE_INSTANCE_MANAGER_INPLACE_UPDATES` | When set to `true`, enables in-place updates of the instance manager after an update of the operator, avoiding rolling updates of the cluster (default `false`)
-`EXPIRING_CHECK_THRESHOLD` | Determines the threshold, in days, for identifying a certificate as expiring. Default is 7. 
+`EXPIRING_CHECK_THRESHOLD` | Determines the threshold, in days, for identifying a certificate as expiring. Default is 7.
 `INCLUDE_PLUGINS` | A comma-separated list of plugins to be always included in the Cluster's reconciliation.
 `INHERITED_ANNOTATIONS` | List of annotation names that, when defined in a `Cluster` metadata, will be inherited by all the generated resources, including pods
 `INHERITED_LABELS` | List of label names that, when defined in a `Cluster` metadata, will be inherited by all the generated resources, including pods
@@ -60,7 +64,7 @@ Name | Description
 `POSTGRES_IMAGE_NAME` | The name of the PostgreSQL image used by default for new clusters. Defaults to the version specified in the operator.
 `PULL_SECRET_NAME` | Name of an additional pull secret to be defined in the operator's namespace and to be used to download images
 `STANDBY_TCP_USER_TIMEOUT` | Defines the [`TCP_USER_TIMEOUT` socket option](https://www.postgresql.org/docs/current/runtime-config-connection.html#GUC-TCP-USER-TIMEOUT) in milliseconds for replication connections from standby instances to the primary. Default is 5000 (5 seconds). Set to `0` to use the system's default.
-`DRAIN_TAINTS` | Specifies the taint keys that should be interpreted as indicators of node drain. By default, it includes the taints commonly applied by [kubectl](https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/), [Cluster Autoscaler](https://github.com/kubernetes/autoscaler), and [Karpenter](https://github.com/aws/karpenter-provider-aws): `node.kubernetes.io/unschedulable`, `ToBeDeletedByClusterAutoscaler`, `karpenter.sh/disrupted`, `karpenter.sh/disruption`.
+`WATCH_NAMESPACE` | Specifies the namespace(s) where the operator should watch for resources. Multiple namespaces can be specified separated by commas. If not set, the operator watches all namespaces (cluster-wide mode).
 
 Values in `INHERITED_ANNOTATIONS` and `INHERITED_LABELS` support path-like wildcards. For example, the value `example.com/*` will match
 both the value `example.com/one` and `example.com/two`.
@@ -140,9 +144,10 @@ kubectl delete pods -n [NAMESPACE_NAME_HERE] \
   -l app.kubernetes.io/name=cloudnative-pg
 ```
 
-!!! Warning
+:::warning
     Customizations will be applied only to `Cluster` resources created
     after the reload of the operator deployment.
+:::
 
 Following the above example, if the `Cluster` definition contains a `categories`
 annotation and any of the `environment`, `workload`, or `app` labels, these will
@@ -164,7 +169,7 @@ Add `--pprof-server=true` to the args list, for example:
       containers:
       - args:
         - controller
-        - --enable-leader-election
+        - --leader-elect
         - --config-map-name=cnpg-controller-manager-config
         - --secret-name=cnpg-controller-manager-config
         - --log-level=info
@@ -176,8 +181,9 @@ Add `--pprof-server=true` to the args list, for example:
 After saving, the deployment will roll out and the new pod will
 have the pprof server enabled.
 
-!!! Important
+:::info[Important]
     The pprof server only serves plain HTTP on port `6060`.
+:::
 
 To access the pprof endpoints from your local machine, use
 port-forwarding:
@@ -190,8 +196,9 @@ go tool pprof http://localhost:6060/debug/pprof/profile?seconds=30
 
 You can also access pprof using the browser at [http://localhost:6060/debug/pprof/](http://localhost:6060/debug/pprof/).
 
-!!! Warning
+:::warning
     The example above uses `kubectl port-forward` for local testing only.
     This is **not** the intended way to expose the feature in production.
     Treat pprof as a sensitive debugging interface and never expose it publicly.
     If you must access it remotely, secure it with proper network policies and access controls.
+:::

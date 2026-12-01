@@ -29,6 +29,8 @@ import (
 
 	pkgutils "github.com/xataio/xata-cnpg/pkg/utils"
 	"github.com/xataio/xata-cnpg/tests"
+	clusterasserts "github.com/xataio/xata-cnpg/tests/internal/asserts/cluster"
+	pgbouncerasserts "github.com/xataio/xata-cnpg/tests/internal/asserts/pgbouncer"
 	"github.com/xataio/xata-cnpg/tests/utils/proxy"
 	"github.com/xataio/xata-cnpg/tests/utils/yaml"
 
@@ -58,9 +60,9 @@ var _ = Describe("PGBouncer Metrics", Label(tests.LabelObservability), func() {
 
 			clusterName, err = yaml.GetResourceNameFromYAML(env.Scheme, cnpgCluster)
 			Expect(err).ToNot(HaveOccurred())
-			AssertCreateCluster(namespace, clusterName, cnpgCluster, env)
+			clusterasserts.AssertCreateCluster(env, testTimeouts, namespace, clusterName, cnpgCluster)
 
-			createAndAssertPgBouncerPoolerIsSetUp(namespace, poolerBasicAuthRWSampleFile, 1)
+			pgbouncerasserts.AssertPgBouncerPoolerIsSetUp(env, namespace, poolerBasicAuthRWSampleFile, 1)
 
 			poolerName, err := yaml.GetResourceNameFromYAML(env.Scheme, poolerBasicAuthRWSampleFile)
 			Expect(err).ToNot(HaveOccurred())

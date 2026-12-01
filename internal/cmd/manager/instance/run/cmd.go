@@ -25,7 +25,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 
 	"github.com/cloudnative-pg/machinery/pkg/log"
 	"github.com/spf13/cobra"
@@ -66,13 +65,7 @@ import (
 	"github.com/xataio/xata-cnpg/pkg/versions"
 )
 
-var (
-	scheme = runtime.NewScheme()
-
-	// errWALArchivePluginNotAvailable is returned when the configured
-	// WAL archiving plugin is not available or cannot be found.
-	errWALArchivePluginNotAvailable = fmt.Errorf("WAL archive plugin not available")
-)
+var scheme = runtime.NewScheme()
 
 func init() {
 	_ = clientgoscheme.AddToScheme(scheme)
@@ -143,9 +136,6 @@ func NewCmd() *cobra.Command {
 			if errors.Is(err, postgres.ErrNoFreeWALSpace) {
 				os.Exit(apiv1.MissingWALDiskSpaceExitCode)
 			}
-			if errors.Is(err, errWALArchivePluginNotAvailable) {
-				os.Exit(apiv1.MissingWALArchivePlugin)
-			}
 
 			return err
 		},
@@ -192,19 +182,9 @@ func runSubCommand( //nolint:gocognit,gocyclo
 		"build", versions.Info,
 		"skipNameValidation", skipNameValidation)
 
-	// In noop bootstrap mode, skip pre-flight checks only while PGDATA hasn't arrived yet.
-	// Once PGDATA exists (e.g. after a restart), run them normally.
+	// In noop bootstrap mode, skip WAL directory reconciliation only while PGDATA
+	// hasn't arrived yet. Once PGDATA exists (e.g. after a restart), run it normally.
 	pgdataExists := pgDataExists(instance.PgData)
-	if !instance.IsNoopBootstrap() || pgdataExists {
-		contextLogger.Info("Checking for free disk space for WALs before starting PostgreSQL")
-		hasDiskSpaceForWals, err := instance.CheckHasDiskSpaceForWAL(ctx)
-		if err != nil {
-			contextLogger.Error(err, "Error while checking if there is enough disk space for WALs, skipping")
-		} else if !hasDiskSpaceForWals {
-			contextLogger.Info("Detected low-disk space condition, avoid starting the instance")
-			return postgres.ErrNoFreeWALSpace
-		}
-	}
 
 	mgr, err := ctrl.NewManager(config.GetConfigOrDie(), ctrl.Options{
 		Scheme: scheme,
@@ -269,9 +249,8 @@ func runSubCommand( //nolint:gocognit,gocyclo
 	postgresStartConditions := concurrency.MultipleExecuted{}
 	exitedConditions := concurrency.MultipleExecuted{}
 
-	var loadedPluginNames []string
 	pluginRepository := repository.New()
-	if loadedPluginNames, err = pluginRepository.RegisterUnixSocketPluginsInPath(
+	if _, err = pluginRepository.RegisterUnixSocketPluginsInPath(
 		configuration.Current.PluginSocketDir,
 	); err != nil {
 		contextLogger.Error(err, "Unable to load sidecar CNPG-i plugins, skipping")
@@ -397,7 +376,7 @@ func runSubCommand( //nolint:gocognit,gocyclo
 	localSrv, err := webserver.NewLocalWebServer(
 		instance,
 		mgr.GetClient(),
-		mgr.GetEventRecorderFor("local-webserver"),
+		mgr.GetEventRecorderFor("local-webserver"), //nolint:staticcheck
 	)
 	if err != nil {
 		contextLogger.Error(err, "unable to create local webserver runnable")
@@ -435,27 +414,24 @@ func runSubCommand( //nolint:gocognit,gocyclo
 	contextLogger.Info("starting controller-runtime manager")
 	if err := mgr.Start(onlineUpgradeCtx); err != nil {
 		contextLogger.Error(err, "unable to run controller-runtime manager")
+		if errors.Is(err, postgres.ErrNoFreeWALSpace) {
+			return makeUnretryableError(postgres.ErrNoFreeWALSpace)
+		}
+		if hasSpace, checkErr := instance.CheckHasDiskSpaceForWAL(ctx); checkErr == nil && !hasSpace {
+			contextLogger.Warning("Detected low WAL disk space, but the manager error is not WAL-space related",
+				"originalError", err)
+			return makeUnretryableError(fmt.Errorf("%w: %w", postgres.ErrNoFreeWALSpace, err))
+		}
 		return makeUnretryableError(err)
 	}
 
 	contextLogger.Info("Checking for free disk space for WALs after PostgreSQL finished")
-	hasDiskSpaceForWals, diskErr := instance.CheckHasDiskSpaceForWAL(ctx)
-	if diskErr != nil {
-		contextLogger.Error(diskErr, "Error while checking if there is enough disk space for WALs, skipping")
+	hasDiskSpaceForWals, err := instance.CheckHasDiskSpaceForWAL(ctx)
+	if err != nil {
+		contextLogger.Error(err, "Error while checking if there is enough disk space for WALs, skipping")
 	} else if !hasDiskSpaceForWals {
 		contextLogger.Info("Detected low-disk space condition")
 		return makeUnretryableError(postgres.ErrNoFreeWALSpace)
-	}
-
-	if instance.Cluster != nil {
-		enabledArchiverPluginName := instance.Cluster.GetEnabledWALArchivePluginName()
-		if enabledArchiverPluginName != "" && !slices.Contains(loadedPluginNames, enabledArchiverPluginName) {
-			contextLogger.Info(
-				"Detected missing WAL archiver plugin, waiting for the operator to rollout a new instance Pod",
-				"enabledArchiverPluginName", enabledArchiverPluginName,
-				"loadedPluginNames", loadedPluginNames)
-			return makeUnretryableError(errWALArchivePluginNotAvailable)
-		}
 	}
 
 	return nil

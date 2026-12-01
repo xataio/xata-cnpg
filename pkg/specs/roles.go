@@ -64,7 +64,7 @@ func CreateRole(cluster apiv1.Cluster, backupOrigin *apiv1.Backup, activeBackups
 		},
 		{
 			APIGroups: []string{
-				"postgresql.cnpg.io",
+				apiv1.SchemeGroupVersion.Group,
 			},
 			Resources: []string{
 				"clusters",
@@ -80,7 +80,7 @@ func CreateRole(cluster apiv1.Cluster, backupOrigin *apiv1.Backup, activeBackups
 		},
 		{
 			APIGroups: []string{
-				"postgresql.cnpg.io",
+				apiv1.SchemeGroupVersion.Group,
 			},
 			Resources: []string{
 				"clusters/status",
@@ -109,7 +109,7 @@ func CreateRole(cluster apiv1.Cluster, backupOrigin *apiv1.Backup, activeBackups
 		},
 		{
 			APIGroups: []string{
-				"postgresql.cnpg.io",
+				apiv1.SchemeGroupVersion.Group,
 			},
 			Resources: []string{
 				"databases",
@@ -124,7 +124,7 @@ func CreateRole(cluster apiv1.Cluster, backupOrigin *apiv1.Backup, activeBackups
 		},
 		{
 			APIGroups: []string{
-				"postgresql.cnpg.io",
+				apiv1.SchemeGroupVersion.Group,
 			},
 			Resources: []string{
 				"databases/status",
@@ -137,7 +137,7 @@ func CreateRole(cluster apiv1.Cluster, backupOrigin *apiv1.Backup, activeBackups
 		},
 		{
 			APIGroups: []string{
-				"postgresql.cnpg.io",
+				apiv1.SchemeGroupVersion.Group,
 			},
 			Resources: []string{
 				"publications",
@@ -152,7 +152,7 @@ func CreateRole(cluster apiv1.Cluster, backupOrigin *apiv1.Backup, activeBackups
 		},
 		{
 			APIGroups: []string{
-				"postgresql.cnpg.io",
+				apiv1.SchemeGroupVersion.Group,
 			},
 			Resources: []string{
 				"publications/status",
@@ -165,7 +165,7 @@ func CreateRole(cluster apiv1.Cluster, backupOrigin *apiv1.Backup, activeBackups
 		},
 		{
 			APIGroups: []string{
-				"postgresql.cnpg.io",
+				apiv1.SchemeGroupVersion.Group,
 			},
 			Resources: []string{
 				"subscriptions",
@@ -180,7 +180,7 @@ func CreateRole(cluster apiv1.Cluster, backupOrigin *apiv1.Backup, activeBackups
 		},
 		{
 			APIGroups: []string{
-				"postgresql.cnpg.io",
+				apiv1.SchemeGroupVersion.Group,
 			},
 			Resources: []string{
 				"subscriptions/status",
@@ -193,7 +193,7 @@ func CreateRole(cluster apiv1.Cluster, backupOrigin *apiv1.Backup, activeBackups
 		},
 		{
 			APIGroups: []string{
-				"postgresql.cnpg.io",
+				apiv1.SchemeGroupVersion.Group,
 			},
 			Resources: []string{
 				"failoverquorums",
@@ -209,7 +209,7 @@ func CreateRole(cluster apiv1.Cluster, backupOrigin *apiv1.Backup, activeBackups
 		},
 		{
 			APIGroups: []string{
-				"postgresql.cnpg.io",
+				apiv1.SchemeGroupVersion.Group,
 			},
 			Resources: []string{
 				"failoverquorums/status",
@@ -498,7 +498,7 @@ func backupRules(backupOrigin *apiv1.Backup, activeBackups []string) []rbacv1.Po
 
 	if backupOrigin != nil {
 		rules = append(rules, rbacv1.PolicyRule{
-			APIGroups:     []string{"postgresql.cnpg.io"},
+			APIGroups:     []string{apiv1.SchemeGroupVersion.Group},
 			Resources:     []string{"backups"},
 			Verbs:         []string{"get"},
 			ResourceNames: []string{backupOrigin.Name},
@@ -512,13 +512,13 @@ func backupRules(backupOrigin *apiv1.Backup, activeBackups []string) []rbacv1.Po
 
 	return append(rules,
 		rbacv1.PolicyRule{
-			APIGroups:     []string{"postgresql.cnpg.io"},
+			APIGroups:     []string{apiv1.SchemeGroupVersion.Group},
 			Resources:     []string{"backups"},
 			Verbs:         []string{"get", "patch"},
 			ResourceNames: names,
 		},
 		rbacv1.PolicyRule{
-			APIGroups:     []string{"postgresql.cnpg.io"},
+			APIGroups:     []string{apiv1.SchemeGroupVersion.Group},
 			Resources:     []string{"backups/status"},
 			Verbs:         []string{"get", "patch", "update"},
 			ResourceNames: names,

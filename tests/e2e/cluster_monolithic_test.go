@@ -28,6 +28,7 @@ import (
 
 	apiv1 "github.com/xataio/xata-cnpg/api/v1"
 	"github.com/xataio/xata-cnpg/tests"
+	clusterasserts "github.com/xataio/xata-cnpg/tests/internal/asserts/cluster"
 	"github.com/xataio/xata-cnpg/tests/utils/importdb"
 	"github.com/xataio/xata-cnpg/tests/utils/postgres"
 	"github.com/xataio/xata-cnpg/tests/utils/timeouts"
@@ -78,7 +79,7 @@ var _ = Describe("Imports with Monolithic Approach", Label(tests.LabelImportingD
 			Expect(err).ToNot(HaveOccurred())
 			namespace, err = env.CreateUniqueTestNamespace(env.Ctx, env.Client, namespacePrefix)
 			Expect(err).ToNot(HaveOccurred())
-			AssertCreateCluster(namespace, sourceClusterName, sourceClusterFile, env)
+			clusterasserts.AssertCreateCluster(env, testTimeouts, namespace, sourceClusterName, sourceClusterFile)
 		})
 
 		By("creating several roles, one of them a superuser and source databases", func() {
@@ -155,7 +156,7 @@ var _ = Describe("Imports with Monolithic Approach", Label(tests.LabelImportingD
 				sourceRoles,
 			)
 			Expect(err).ToNot(HaveOccurred())
-			AssertClusterIsReady(namespace, targetClusterName, testTimeouts[timeouts.ClusterIsReady], env)
+			clusterasserts.AssertClusterIsReady(env, namespace, targetClusterName, testTimeouts[timeouts.ClusterIsReady])
 		})
 
 		By("connect to the imported cluster", func() {
@@ -203,7 +204,8 @@ var _ = Describe("Imports with Monolithic Approach", Label(tests.LabelImportingD
 			databaseSuperUser), func() {
 			row := connTarget.QueryRow(fmt.Sprintf(
 				"SELECT usesuper FROM pg_catalog.pg_user WHERE usename='%s'",
-				databaseSuperUser))
+				databaseSuperUser,
+			))
 			var superUser bool
 			err := row.Scan(&superUser)
 			Expect(err).ToNot(HaveOccurred())

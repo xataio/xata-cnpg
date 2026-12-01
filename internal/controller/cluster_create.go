@@ -40,7 +40,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/tools/record"
-	k8slices "k8s.io/utils/strings/slices"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -49,6 +48,8 @@ import (
 	"github.com/xataio/xata-cnpg/pkg/certs"
 	"github.com/xataio/xata-cnpg/pkg/postgres"
 	"github.com/xataio/xata-cnpg/pkg/reconciler/persistentvolumeclaim"
+	"github.com/xataio/xata-cnpg/pkg/resources/status"
+	"github.com/xataio/xata-cnpg/pkg/servicespec"
 	"github.com/xataio/xata-cnpg/pkg/specs"
 	"github.com/xataio/xata-cnpg/pkg/utils"
 	"github.com/xataio/xata-cnpg/pkg/versions"
@@ -402,6 +403,7 @@ func (r *ClusterReconciler) serviceReconciler(
 			return nil
 		}
 		contextLogger.Info("creating service")
+		servicespec.SetLastApplied(&proposed.ObjectMeta, &proposed.Spec)
 		return r.Create(ctx, proposed)
 	}
 	if err != nil {
@@ -423,12 +425,6 @@ func (r *ClusterReconciler) serviceReconciler(
 	}
 	var shouldUpdate bool
 
-	// we ensure that the selector perfectly match
-	if !reflect.DeepEqual(proposed.Spec.Selector, livingService.Spec.Selector) {
-		livingService.Spec.Selector = proposed.Spec.Selector
-		shouldUpdate = true
-	}
-
 	// we ensure we've some space to store the labels and the annotations
 	if livingService.Labels == nil {
 		livingService.Labels = make(map[string]string)
@@ -448,13 +444,25 @@ func (r *ClusterReconciler) serviceReconciler(
 		shouldUpdate = true
 	}
 
+	// Three-way merge: start from living spec, overlay proposed changes,
+	// and use last-applied annotation to detect intentional field removals
+	patchedSpec := livingService.Spec.DeepCopy()
+	if err := servicespec.ApplyProposedChanges(patchedSpec, &proposed.Spec, livingService.Annotations); err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(*patchedSpec, livingService.Spec) {
+		livingService.Spec = *patchedSpec
+		shouldUpdate = true
+	}
+
 	if !shouldUpdate {
 		return nil
 	}
 
 	if strategy == apiv1.ServiceUpdateStrategyPatch {
+		// Store the proposed spec for future three-way merges
+		servicespec.SetLastApplied(&livingService.ObjectMeta, &proposed.Spec)
 		contextLogger.Info("reconciling service")
-		// we update to ensure that we substitute the selectors
 		return r.Update(ctx, &livingService)
 	}
 
@@ -1027,10 +1035,12 @@ func createOrPatchPodMonitor(
 		return nil
 	// Pod monitor disabled and pod monitor present - delete it
 	case !manager.IsPodMonitorEnabled() && podMonitor != nil:
-		contextLogger.Info("Deleting PodMonitor")
-		if err := cli.Delete(ctx, podMonitor); err != nil {
-			if !apierrs.IsNotFound(err) {
-				return err
+		if _, owned := IsOwnedByCluster(podMonitor); owned {
+			contextLogger.Info("Deleting PodMonitor")
+			if err := cli.Delete(ctx, podMonitor); err != nil {
+				if !apierrs.IsNotFound(err) {
+					return err
+				}
 			}
 		}
 		return nil
@@ -1090,14 +1100,60 @@ func (r *ClusterReconciler) createRoleBinding(ctx context.Context, cluster *apiv
 	return nil
 }
 
-// generateNodeSerial extracts the first free node serial in this pods
-func (r *ClusterReconciler) generateNodeSerial(ctx context.Context, cluster *apiv1.Cluster) (int, error) {
-	cluster.Status.LatestGeneratedNode++
-	if err := r.Status().Update(ctx, cluster); err != nil {
-		return 0, err
-	}
+// nextNodeSerial returns the next serial without persisting it. Callers must
+// only persist via recordGeneratedNodeSerial after the Job and PVCs for this
+// serial have been committed; persisting earlier leaks the serial on a later
+// reconcile failure.
+func nextNodeSerial(cluster *apiv1.Cluster) int {
+	return cluster.Status.LatestGeneratedNode + 1
+}
 
-	return cluster.Status.LatestGeneratedNode, nil
+// ensureJobAdoptable verifies that an existing Job with the given name is
+// owned by this cluster and may be adopted by the reconciler. A NotFound
+// on the Get means the cache lags behind the AlreadyExists just reported
+// by Create: short-requeue rather than proceed with unverified adoption.
+func (r *ClusterReconciler) ensureJobAdoptable(
+	ctx context.Context,
+	cluster *apiv1.Cluster,
+	jobName string,
+) (ctrl.Result, error) {
+	var existing batchv1.Job
+	if err := r.Get(ctx, client.ObjectKey{
+		Namespace: cluster.Namespace,
+		Name:      jobName,
+	}, &existing); err != nil {
+		if apierrs.IsNotFound(err) {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+		return ctrl.Result{}, fmt.Errorf("cannot get existing job %q for adoption: %w", jobName, err)
+	}
+	if owner, ok := IsOwnedByCluster(&existing); !ok || owner != cluster.Name {
+		return ctrl.Result{}, fmt.Errorf("refusing to adopt job %q: not owned by cluster %q", jobName, cluster.Name)
+	}
+	return ctrl.Result{}, nil
+}
+
+// recordGeneratedNodeSerial persists cluster.Status.LatestGeneratedNode under
+// an optimistic-lock patch. No-op when already at or past nodeSerial, so safe
+// for retries that re-derive the same serial after adopting an existing Job.
+func (r *ClusterReconciler) recordGeneratedNodeSerial(
+	ctx context.Context,
+	cluster *apiv1.Cluster,
+	nodeSerial int,
+) error {
+	if cluster.Status.LatestGeneratedNode >= nodeSerial {
+		return nil
+	}
+	return status.PatchWithOptimisticLock(ctx, r.Client, cluster,
+		func(c *apiv1.Cluster) {
+			// Re-checked on the server-fresh copy PatchWithOptimisticLock
+			// refetches: the outer guard only saw the stale in-memory value,
+			// so this also guards a concurrent reconcile that already advanced it.
+			if c.Status.LatestGeneratedNode < nodeSerial {
+				c.Status.LatestGeneratedNode = nodeSerial
+			}
+		},
+	)
 }
 
 func (r *ClusterReconciler) createPrimaryInstance(
@@ -1140,34 +1196,14 @@ func (r *ClusterReconciler) createPrimaryInstance(
 		return r.createPrimaryInstanceNoop(ctx, cluster)
 	}
 
-	var (
-		backup           *apiv1.Backup
-		recoverySnapshot *persistentvolumeclaim.StorageSource
-	)
-	// If the cluster is bootstrapping from recovery, it may do so from:
-	//  1 - a backup object, which may be done with volume snapshots or object storage
-	//  2 - volume snapshots
-	// We need to check that whichever alternative is used, the backup/snapshot is completed.
-	if cluster.Spec.Bootstrap != nil &&
-		cluster.Spec.Bootstrap.Recovery != nil {
-		var err error
-		backup, err = getOriginBackup(ctx, r.Client, r.Recorder, cluster)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-
-		if res, err := r.checkReadyForRecovery(ctx, backup, cluster); !res.IsZero() || err != nil {
-			return res, err
-		}
-
-		recoverySnapshot = persistentvolumeclaim.GetCandidateStorageSourceForPrimary(cluster, backup)
+	// If the cluster is bootstrapping from recovery, resolve the source backup
+	// or volume snapshot and make sure it is ready before proceeding.
+	backup, recoverySnapshot, res, err := r.resolvePrimaryRecoverySource(ctx, cluster)
+	if !res.IsZero() || err != nil {
+		return res, err
 	}
 
-	// Generate a new node serial
-	nodeSerial, err := r.generateNodeSerial(ctx, cluster)
-	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("cannot generate node serial: %w", err)
-	}
+	nodeSerial := nextNodeSerial(cluster)
 
 	// Create the PVCs from the cluster definition, and if bootstrapping from
 	// recoverySnapshot, use that as the source
@@ -1182,7 +1218,10 @@ func (r *ClusterReconciler) createPrimaryInstance(
 	}
 
 	// We are bootstrapping a cluster and in need to create the first node
-	var job *batchv1.Job
+	var (
+		job          *batchv1.Job
+		eventMessage string
+	)
 
 	isBootstrappingFromRecovery := cluster.Spec.Bootstrap != nil && cluster.Spec.Bootstrap.Recovery != nil
 	isBootstrappingFromBaseBackup := cluster.Spec.Bootstrap != nil && cluster.Spec.Bootstrap.PgBaseBackup != nil
@@ -1198,26 +1237,21 @@ func (r *ClusterReconciler) createPrimaryInstance(
 			return ctrl.Result{}, err
 		}
 		if metadata == nil {
-			r.Recorder.Eventf(cluster, "Warning", "SnapshotSourceNotFound",
-				"Cannot create the primary instance: volume snapshot source %s (%s) does not exist",
-				recoverySnapshot.DataSource.Name, recoverySnapshot.DataSource.Kind)
-			return ctrl.Result{}, fmt.Errorf(
-				"volume snapshot source %s (%s) not found while creating the primary instance",
-				recoverySnapshot.DataSource.Name, recoverySnapshot.DataSource.Kind)
+			return ctrl.Result{}, r.snapshotSourceNotFound(cluster, recoverySnapshot)
 		}
-		r.Recorder.Event(cluster, "Normal", "CreatingInstance", "Primary instance (from volumeSnapshots)")
+		eventMessage = "Primary instance (from volumeSnapshots)"
 		job = specs.CreatePrimaryJobViaRestoreSnapshot(*cluster, nodeSerial, metadata, backup)
 
 	case isBootstrappingFromRecovery:
-		r.Recorder.Event(cluster, "Normal", "CreatingInstance", "Primary instance (from backup)")
+		eventMessage = "Primary instance (from backup)"
 		job = specs.CreatePrimaryJobViaRecovery(*cluster, nodeSerial, backup)
 
 	case isBootstrappingFromBaseBackup:
-		r.Recorder.Event(cluster, "Normal", "CreatingInstance", "Primary instance (from physical backup)")
+		eventMessage = "Primary instance (from physical backup)"
 		job = specs.CreatePrimaryJobViaPgBaseBackup(*cluster, nodeSerial)
 
 	default:
-		r.Recorder.Event(cluster, "Normal", "CreatingInstance", "Primary instance (initdb)")
+		eventMessage = "Primary instance (initdb)"
 		job = specs.CreatePrimaryJobViaInitdb(*cluster, nodeSerial)
 	}
 
@@ -1227,21 +1261,134 @@ func (r *ClusterReconciler) createPrimaryInstance(
 	}
 
 	podName := fmt.Sprintf("%v-%v", cluster.Name, nodeSerial)
-	if err = r.setPrimaryInstance(ctx, cluster, podName); err != nil {
+	if err := r.setPrimaryInstance(ctx, cluster, podName); err != nil {
 		contextLogger.Error(err, "Unable to set the primary instance name")
 		return ctrl.Result{}, err
 	}
 
-	err = r.RegisterPhase(ctx, cluster, apiv1.PhaseFirstPrimary,
-		fmt.Sprintf("Creating primary instance %v", podName))
-	if err != nil {
+	if err := r.RegisterPhase(ctx, cluster, apiv1.PhaseFirstPrimary,
+		fmt.Sprintf("Creating primary instance %v", podName)); err != nil {
 		return ctrl.Result{}, err
 	}
 
-	contextLogger.Info("Creating new Job",
-		"jobName", job.Name,
-		"primary", true)
+	inheritJobMetadata(cluster, job)
 
+	switch err := r.Create(ctx, job); {
+	case err == nil:
+		contextLogger.Info("Created new Job", "job", job.Name, "primary", true)
+		r.Recorder.Event(cluster, "Normal", "CreatingInstance", eventMessage)
+	case apierrs.IsAlreadyExists(err):
+		// A previous reconcile created the Job but did not run to
+		// completion. Adopt it so we can persist the counter bump for
+		// this serial.
+		if result, adoptErr := r.ensureJobAdoptable(ctx, cluster, job.Name); adoptErr != nil || !result.IsZero() {
+			return result, adoptErr
+		}
+		contextLogger.Info("Job already exists, adopting it", "job", job.Name)
+	default:
+		contextLogger.Error(err, "Unable to create job", "job", job)
+		return ctrl.Result{}, err
+	}
+
+	if err := r.recordGeneratedNodeSerial(ctx, cluster, nodeSerial); err != nil {
+		return ctrl.Result{}, fmt.Errorf("cannot persist generated node serial: %w", err)
+	}
+
+	return ctrl.Result{RequeueAfter: 30 * time.Second}, ErrNextLoop
+}
+
+// resolvePrimaryRecoverySource resolves the backup or volume snapshot used to
+// bootstrap the first primary, when the cluster bootstraps from recovery. It
+// returns a non-zero result (to be propagated to the caller) when the source is
+// not ready yet.
+func (r *ClusterReconciler) resolvePrimaryRecoverySource(
+	ctx context.Context,
+	cluster *apiv1.Cluster,
+) (*apiv1.Backup, *persistentvolumeclaim.StorageSource, ctrl.Result, error) {
+	// If the cluster is bootstrapping from recovery, it may do so from:
+	//  1 - a backup object, which may be done with volume snapshots or object storage
+	//  2 - volume snapshots
+	// We need to check that whichever alternative is used, the backup/snapshot is completed.
+	if cluster.Spec.Bootstrap == nil ||
+		cluster.Spec.Bootstrap.Recovery == nil {
+		return nil, nil, ctrl.Result{}, nil
+	}
+
+	backup, err := r.getOriginBackup(ctx, cluster)
+	if err != nil {
+		return nil, nil, ctrl.Result{}, err
+	}
+
+	if res, err := r.checkReadyForRecovery(ctx, backup, cluster); !res.IsZero() || err != nil {
+		return nil, nil, res, err
+	}
+
+	recoverySnapshot := persistentvolumeclaim.GetCandidateStorageSourceForPrimary(cluster, backup)
+	return backup, recoverySnapshot, ctrl.Result{}, nil
+}
+
+// buildPrimaryInstanceJob builds the bootstrap Job for the first primary
+// instance, selecting the variant (initdb, recovery, pgBaseBackup or volume
+// snapshot restore) according to the cluster bootstrap configuration.
+func (r *ClusterReconciler) buildPrimaryInstanceJob(
+	ctx context.Context,
+	cluster *apiv1.Cluster,
+	nodeSerial int,
+	backup *apiv1.Backup,
+	recoverySnapshot *persistentvolumeclaim.StorageSource,
+) (*batchv1.Job, error) {
+	isBootstrappingFromRecovery := cluster.Spec.Bootstrap != nil && cluster.Spec.Bootstrap.Recovery != nil
+	isBootstrappingFromBaseBackup := cluster.Spec.Bootstrap != nil && cluster.Spec.Bootstrap.PgBaseBackup != nil
+
+	switch {
+	case isBootstrappingFromRecovery && recoverySnapshot != nil:
+		metadata, err := persistentvolumeclaim.GetSourceMetadataOrNil(
+			ctx,
+			r.Client,
+			cluster.Namespace,
+			recoverySnapshot.DataSource,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if metadata == nil {
+			return nil, r.snapshotSourceNotFound(cluster, recoverySnapshot)
+		}
+		r.Recorder.Event(cluster, "Normal", "CreatingInstance", "Primary instance (from volumeSnapshots)")
+		return specs.CreatePrimaryJobViaRestoreSnapshot(*cluster, nodeSerial, metadata, backup), nil
+
+	case isBootstrappingFromRecovery:
+		r.Recorder.Event(cluster, "Normal", "CreatingInstance", "Primary instance (from backup)")
+		return specs.CreatePrimaryJobViaRecovery(*cluster, nodeSerial, backup), nil
+
+	case isBootstrappingFromBaseBackup:
+		r.Recorder.Event(cluster, "Normal", "CreatingInstance", "Primary instance (from physical backup)")
+		return specs.CreatePrimaryJobViaPgBaseBackup(*cluster, nodeSerial), nil
+
+	default:
+		r.Recorder.Event(cluster, "Normal", "CreatingInstance", "Primary instance (initdb)")
+		return specs.CreatePrimaryJobViaInitdb(*cluster, nodeSerial), nil
+	}
+}
+
+// snapshotSourceNotFound records a warning event on the cluster and returns
+// an error when the volume snapshot used to create the primary instance does
+// not exist
+func (r *ClusterReconciler) snapshotSourceNotFound(
+	cluster *apiv1.Cluster,
+	recoverySnapshot *persistentvolumeclaim.StorageSource,
+) error {
+	r.Recorder.Eventf(cluster, "Warning", "SnapshotSourceNotFound",
+		"Cannot create the primary instance: volume snapshot source %s (%s) does not exist",
+		recoverySnapshot.DataSource.Name, recoverySnapshot.DataSource.Kind)
+	return fmt.Errorf(
+		"volume snapshot source %s (%s) not found while creating the primary instance",
+		recoverySnapshot.DataSource.Name, recoverySnapshot.DataSource.Kind)
+}
+
+// inheritJobMetadata propagates the cluster's inherited annotations and labels
+// onto an instance Job and its pod template.
+func inheritJobMetadata(cluster *apiv1.Cluster, job *batchv1.Job) {
 	utils.InheritAnnotations(&job.ObjectMeta, cluster.Annotations,
 		cluster.GetFixedInheritedAnnotations(), configuration.Current)
 	utils.InheritAnnotations(&job.Spec.Template.ObjectMeta, cluster.Annotations,
@@ -1250,21 +1397,15 @@ func (r *ClusterReconciler) createPrimaryInstance(
 		cluster.GetFixedInheritedLabels(), configuration.Current)
 	utils.InheritLabels(&job.Spec.Template.ObjectMeta, cluster.Labels,
 		cluster.GetFixedInheritedLabels(), configuration.Current)
-
-	if err = r.Create(ctx, job); err != nil {
-		if apierrs.IsAlreadyExists(err) {
-			// This Job was already created, maybe the cache is stale.
-			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
-		}
-
-		contextLogger.Error(err, "Unable to create job", "job", job)
-		return ctrl.Result{}, err
-	}
-
-	return ctrl.Result{RequeueAfter: 30 * time.Second}, ErrNextLoop
 }
 
-// getOriginBackup gets the backup that is used to bootstrap a new PostgreSQL cluster
+// getOriginBackup gets the backup that is used to bootstrap the cluster
+func (r *ClusterReconciler) getOriginBackup(ctx context.Context, cluster *apiv1.Cluster) (*apiv1.Backup, error) {
+	return getOriginBackup(ctx, r.Client, r.Recorder, cluster)
+}
+
+// getOriginBackup gets the backup that is used to bootstrap a new PostgreSQL
+// cluster. It is a free function because the backup controller also needs it.
 func getOriginBackup(
 	ctx context.Context,
 	cli client.Client,
@@ -1305,16 +1446,9 @@ func (r *ClusterReconciler) joinReplicaInstance(
 ) (ctrl.Result, error) {
 	contextLogger := log.FromContext(ctx)
 
+	// Replicas always join from the primary: creating them from a
+	// VolumeSnapshot backup is disabled in this fork.
 	job := specs.JoinReplicaInstance(*cluster, nodeSerial)
-
-	contextLogger.Info("Creating new Job",
-		"job", job.Name,
-		"primary", false,
-		"role", job.Spec.Template.Labels[utils.JobRoleLabelName],
-	)
-
-	r.Recorder.Eventf(cluster, "Normal", "CreatingInstance",
-		"Creating instance %v-%v", cluster.Name, nodeSerial)
 
 	if err := r.RegisterPhase(ctx, cluster,
 		apiv1.PhaseCreatingReplica,
@@ -1327,22 +1461,27 @@ func (r *ClusterReconciler) joinReplicaInstance(
 		return ctrl.Result{}, err
 	}
 
-	utils.InheritAnnotations(&job.ObjectMeta, cluster.Annotations,
-		cluster.GetFixedInheritedAnnotations(), configuration.Current)
-	utils.InheritAnnotations(&job.Spec.Template.ObjectMeta, cluster.Annotations,
-		cluster.GetFixedInheritedAnnotations(), configuration.Current)
-	utils.InheritLabels(&job.ObjectMeta, cluster.Labels,
-		cluster.GetFixedInheritedLabels(), configuration.Current)
-	utils.InheritLabels(&job.Spec.Template.ObjectMeta, cluster.Labels,
-		cluster.GetFixedInheritedLabels(), configuration.Current)
+	inheritJobMetadata(cluster, job)
 
-	if err := r.Create(ctx, job); err != nil {
-		if apierrs.IsAlreadyExists(err) {
-			// This Job was already created, maybe the cache is stale.
-			contextLogger.Info("Job already exist, maybe the cache is stale", "pod", job.Name)
-			return ctrl.Result{RequeueAfter: 30 * time.Second}, ErrNextLoop
+	switch err := r.Create(ctx, job); {
+	case err == nil:
+		contextLogger.Info("Created new Job",
+			"job", job.Name,
+			"primary", false,
+			"role", job.Spec.Template.Labels[utils.JobRoleLabelName],
+		)
+		r.Recorder.Eventf(cluster, "Normal", "CreatingInstance",
+			"Creating instance %v-%v", cluster.Name, nodeSerial)
+	case apierrs.IsAlreadyExists(err):
+		// A previous reconcile created the Job but did not run to
+		// completion (e.g. a later status patch conflicted). Adopt it
+		// so we can finish creating the PVCs and persist the counter
+		// bump for this serial.
+		if result, adoptErr := r.ensureJobAdoptable(ctx, cluster, job.Name); adoptErr != nil || !result.IsZero() {
+			return result, adoptErr
 		}
-
+		contextLogger.Info("Job already exists, adopting it", "job", job.Name)
+	default:
 		contextLogger.Error(err, "Unable to create Job", "job", job)
 		return ctrl.Result{}, err
 	}
@@ -1355,6 +1494,10 @@ func (r *ClusterReconciler) joinReplicaInstance(
 		nodeSerial,
 	); err != nil {
 		return ctrl.Result{}, fmt.Errorf("cannot create replica instance PVCs: %w", err)
+	}
+
+	if err := r.recordGeneratedNodeSerial(ctx, cluster, nodeSerial); err != nil {
+		return ctrl.Result{}, fmt.Errorf("cannot persist generated node serial: %w", err)
 	}
 
 	return ctrl.Result{RequeueAfter: 30 * time.Second}, ErrNextLoop
@@ -1407,6 +1550,21 @@ func (r *ClusterReconciler) ensureInstancesAreCreated(
 					return ctrl.Result{}, err
 				}
 				continue
+			}
+
+			// A PVC only becomes ready once the Job that initializes it completes,
+			// or once a Pod attaches to it. When the bootstrap of the first primary
+			// loses a status-patch optimistic-lock race after the data PVC has been
+			// created but before the initialization Job is created, the orphan PVC
+			// is counted as an instance and the cluster never re-enters the
+			// bootstrap gate, so no Job is ever created and this branch would wait
+			// forever (see #11036). If the instance owning this PVC is the intended
+			// primary and no initialization Job exists for it, (re)create it reusing
+			// the serial already assigned to the PVC.
+			if res, handled, err := r.ensurePrimaryBootstrapJob(
+				ctx, cluster, instanceToCreate, &instancePVC, resources.jobs.Items,
+			); err != nil || handled {
+				return res, err
 			}
 
 			contextLogger.Info("Selected PVC is not ready yet, waiting for 1 second",
@@ -1495,7 +1653,7 @@ func findInstancePodToCreate(
 		}
 
 		instanceName := specs.GetInstanceName(cluster.Name, serial)
-		if k8slices.Contains(instanceThatHavePods, instanceName) {
+		if slices.Contains(instanceThatHavePods, instanceName) {
 			continue
 		}
 
@@ -1519,6 +1677,98 @@ func findInstancePodToCreate(
 	}
 
 	return nil, nil
+}
+
+// ensurePrimaryBootstrapJob recovers the first-primary bootstrap when the data
+// PVC has been created but the initialization Job was never created (for
+// instance because a status-patch optimistic-lock conflict aborted
+// createPrimaryInstance after the PVC creation, see #11036). When the instance
+// owning the not-ready PVC is the intended primary and no Job exists for it, it
+// (re)creates the bootstrap Job reusing the serial already assigned to the PVC.
+//
+// It returns handled=true when it took over the reconciliation (the returned
+// result must be propagated), and handled=false to let the caller fall back to
+// the regular wait-and-requeue behavior.
+func (r *ClusterReconciler) ensurePrimaryBootstrapJob(
+	ctx context.Context,
+	cluster *apiv1.Cluster,
+	instanceToCreate *corev1.Pod,
+	instancePVC *corev1.PersistentVolumeClaim,
+	jobs []batchv1.Job,
+) (ctrl.Result, bool, error) {
+	contextLogger := log.FromContext(ctx)
+
+	// Only the primary instance bootstraps a brand-new data directory through a
+	// Job; standby instances are joined via their own path. We treat the
+	// instance as the intended primary when it matches the TargetPrimary or when
+	// its PVC still carries the primary role label.
+	isPrimary := instanceToCreate.Name == cluster.Status.TargetPrimary ||
+		specs.IsPrimary(instancePVC.ObjectMeta)
+	if !isPrimary {
+		return ctrl.Result{}, false, nil
+	}
+
+	// If an initialization Job already exists for this instance, the regular
+	// wait path is correct: the PVC will turn ready once the Job completes.
+	for i := range jobs {
+		if jobs[i].Labels[utils.InstanceNameLabelName] == instanceToCreate.Name {
+			return ctrl.Result{}, false, nil
+		}
+	}
+
+	// Reuse the serial already assigned to the PVC: allocating a new one would
+	// orphan this PVC and create a second instance.
+	nodeSerial, err := specs.GetNodeSerial(instancePVC.ObjectMeta)
+	if err != nil {
+		return ctrl.Result{}, false, err
+	}
+
+	contextLogger.Info(
+		"Recreating the missing bootstrap Job for the primary instance",
+		"instance", instanceToCreate.Name,
+		"serial", nodeSerial,
+	)
+
+	// Set TargetPrimary defensively: if it is not set the instance manager would
+	// shut the primary down as soon as it starts (see reconcileOldPrimary).
+	if cluster.Status.TargetPrimary != instanceToCreate.Name {
+		if err := r.setPrimaryInstance(ctx, cluster, instanceToCreate.Name); err != nil {
+			return ctrl.Result{}, false, fmt.Errorf("unable to set the primary instance name: %w", err)
+		}
+	}
+
+	backup, recoverySnapshot, res, err := r.resolvePrimaryRecoverySource(ctx, cluster)
+	if !res.IsZero() || err != nil {
+		return res, true, err
+	}
+
+	job, err := r.buildPrimaryInstanceJob(ctx, cluster, nodeSerial, backup, recoverySnapshot)
+	if err != nil {
+		return ctrl.Result{}, true, err
+	}
+
+	if err := ctrl.SetControllerReference(cluster, job, r.Scheme); err != nil {
+		return ctrl.Result{}, true, fmt.Errorf("unable to set the owner reference for the bootstrap Job: %w", err)
+	}
+
+	inheritJobMetadata(cluster, job)
+
+	if err := r.Create(ctx, job); err != nil {
+		if apierrs.IsAlreadyExists(err) {
+			// This Job was already created, maybe the cache is stale.
+			return ctrl.Result{RequeueAfter: 1 * time.Second}, true, nil
+		}
+		contextLogger.Error(err, "Unable to create the bootstrap Job", "job", job)
+		return ctrl.Result{}, true, err
+	}
+
+	// Persist the reused serial so the generated-node counter stays consistent:
+	// without this a later instance would be assigned the same serial again.
+	if err := r.recordGeneratedNodeSerial(ctx, cluster, nodeSerial); err != nil {
+		return ctrl.Result{}, true, fmt.Errorf("cannot persist generated node serial: %w", err)
+	}
+
+	return ctrl.Result{RequeueAfter: 1 * time.Second}, true, ErrNextLoop
 }
 
 // checkReadyForRecovery checks if the backup or volumeSnapshots are ready, and
@@ -1584,24 +1834,27 @@ func (r *ClusterReconciler) createPrimaryInstanceNoop(
 	contextLogger := log.FromContext(ctx)
 	contextLogger.Info("Noop bootstrap: skipping bootstrap Job")
 
-	nodeSerial, err := r.generateNodeSerial(ctx, cluster)
-	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("cannot generate node serial: %w", err)
-	}
+	nodeSerial := nextNodeSerial(cluster)
 
 	if err := persistentvolumeclaim.CreateInstancePVCs(ctx, r.Client, cluster, nil, nodeSerial); err != nil {
 		return ctrl.Result{}, fmt.Errorf("cannot create primary instance PVCs: %w", err)
+	}
+
+	// Persist the serial only once its PVCs exist, so a failure above
+	// does not leak it. PVC creation tolerates existing PVCs on a retry.
+	if err := r.recordGeneratedNodeSerial(ctx, cluster, nodeSerial); err != nil {
+		return ctrl.Result{}, fmt.Errorf("cannot persist generated node serial: %w", err)
 	}
 
 	// Set the primary instance immediately after PVC creation, before any
 	// operations that depend on the informer cache (like r.Get). This ensures
 	// TargetPrimary is set even if subsequent steps fail due to cache lag.
 	podName := fmt.Sprintf("%v-%v", cluster.Name, nodeSerial)
-	if err = r.setPrimaryInstance(ctx, cluster, podName); err != nil {
+	if err := r.setPrimaryInstance(ctx, cluster, podName); err != nil {
 		return ctrl.Result{}, err
 	}
 	r.Recorder.Event(cluster, "Normal", "CreatingInstance", "Primary instance (noop bootstrap)")
-	if err = r.RegisterPhase(ctx, cluster, apiv1.PhaseFirstPrimary,
+	if err := r.RegisterPhase(ctx, cluster, apiv1.PhaseFirstPrimary,
 		fmt.Sprintf("Creating primary instance %v (noop bootstrap)", podName)); err != nil {
 		return ctrl.Result{}, err
 	}

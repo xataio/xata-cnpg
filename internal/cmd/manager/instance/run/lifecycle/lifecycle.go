@@ -98,15 +98,9 @@ func (i *PostgresLifecycle) Start(ctx context.Context) error {
 
 	i.instance.SetWaitingForPGData(false)
 
-	// Pre-checks that need PGDATA
-	contextLogger.Info("Checking for free disk space for WALs before starting PostgreSQL")
-	hasDiskSpace, err := i.instance.CheckHasDiskSpaceForWAL(ctx)
-	if err != nil {
-		contextLogger.Warning("Error while checking if there is enough disk space for WALs, skipping", "err", err)
-	} else if !hasDiskSpace {
-		return postgres.ErrNoFreeWALSpace
-	}
-
+	// Pre-checks that need PGDATA. The WAL disk space check runs after the
+	// fencing check in runPostgresAndWait, so a fenced instance can start on a
+	// full WAL disk.
 	if err := instancestorage.ReconcileWalDirectory(ctx); err != nil {
 		contextLogger.Error(err, "unable to move `pg_wal` directory to the attached volume")
 		return err

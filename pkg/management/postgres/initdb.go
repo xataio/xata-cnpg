@@ -436,29 +436,34 @@ func (info InitInfo) executeQueries(sqlUser *sql.DB, queries []string) error {
 		return nil
 	}
 
-	// User init scripts expect the standard "$user", public search_path; the
-	// connection pool pins search_path to pg_catalog at startup (CWE-426), so
-	// we bracket each query. The dedicated *sql.Conn keeps SET and the query
-	// on the same physical connection.
+	// The pool pins search_path to pg_catalog. User-authored init scripts
+	// expect the standard `"$user", public` resolution, so we set that
+	// once at the start of the batch on a dedicated *sql.Conn and reset
+	// at the end. Any user SET inside the script persists across
+	// statements within the same batch, matching PostgreSQL's default
+	// session semantics.
 	ctx := context.Background()
 	conn, err := sqlUser.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("acquiring dedicated connection for init queries: %w", err)
 	}
 	defer func() {
+		// Reset in a defer so the pin is restored even if a query fails;
+		// pooled pgx connections keep session GUCs across reuse.
+		if _, resetErr := conn.ExecContext(ctx, `RESET search_path`); resetErr != nil {
+			log.Error(resetErr, "while resetting search_path after init queries")
+		}
 		_ = conn.Close()
 	}()
 
+	if _, err := conn.ExecContext(ctx, `SET search_path TO "$user", public`); err != nil {
+		return fmt.Errorf("setting search_path before init queries: %w", err)
+	}
+
 	for _, sqlQuery := range queries {
 		log.Debug("Executing query", "sqlQuery", sqlQuery)
-		if _, err := conn.ExecContext(ctx, `SET search_path TO "$user", public`); err != nil {
-			return fmt.Errorf("setting search_path before init query: %w", err)
-		}
 		if _, err := conn.ExecContext(ctx, sqlQuery); err != nil {
 			return err
-		}
-		if _, err := conn.ExecContext(ctx, `RESET search_path`); err != nil {
-			return fmt.Errorf("resetting search_path after init query: %w", err)
 		}
 	}
 

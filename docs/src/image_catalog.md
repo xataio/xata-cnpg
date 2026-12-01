@@ -16,11 +16,12 @@ a `ClusterImageCatalog` is cluster-scoped.
 Both share a common structure, comprising a list of images, each equipped with
 a `major` field indicating the major version of the image.
 
-!!! Warning
+:::warning
     The operator places trust in the user-defined major version and refrains
     from conducting any PostgreSQL version detection. It is the user's
     responsibility to ensure alignment between the declared major version in
     the catalog and the PostgreSQL image.
+:::
 
 The `major` field's value must remain unique within a catalog, preventing
 duplication across images. Distinct catalogs, however, may
@@ -43,7 +44,7 @@ spec:
     - major: 17
       image: ghcr.io/cloudnative-pg/postgresql:17.6-system-trixie
     - major: 18
-      image: ghcr.io/cloudnative-pg/postgresql:18.1-system-trixie
+      image: ghcr.io/cloudnative-pg/postgresql:18.4-system-trixie
 ```
 
 **Example of a Cluster-Wide Catalog using `ClusterImageCatalog` Resource:**
@@ -62,7 +63,7 @@ spec:
     - major: 17
       image: ghcr.io/cloudnative-pg/postgresql:17.6-system-trixie
     - major: 18
-      image: ghcr.io/cloudnative-pg/postgresql:18.1-system-trixie
+      image: ghcr.io/cloudnative-pg/postgresql:18.4-system-trixie
 ```
 
 A `Cluster` resource has the flexibility to reference either an `ImageCatalog`
@@ -119,7 +120,7 @@ You can install all the available catalogs by using the `kustomization` file
 present in the `image-catalogs` directory:
 
 ```shell
-kubectl apply -k https://github.com/cloudnative-pg/artifacts//image-catalogs?ref=main
+kubectl apply -k 'https://github.com/cloudnative-pg/artifacts//image-catalogs?ref=main'
 ```
 
 You can then view all the catalogs deployed with:

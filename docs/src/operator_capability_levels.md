@@ -14,10 +14,11 @@ framework.
 
 ![Operator Capability Levels](./images/operator-capability-level.png)
 
-!!! Important
+:::info[Important]
     Based on the [Operator Capability Levels model](operator_capability_levels.md),
     you can expect a "Level V - Auto Pilot" set of capabilities from the
     CloudNativePG operator.
+:::
 
 Each capability level is associated with a certain set of management features the operator offers:
 
@@ -27,8 +28,9 @@ Each capability level is associated with a certain set of management features th
 4. Deep insights
 5. Auto pilot
 
-!!! Note
+:::note
     We consider this framework as a guide for future work and implementations in the operator.
+:::
 
 ## Level 1: Basic install
 
@@ -37,8 +39,9 @@ operator. This category includes usability and user experience
 enhancements, such as improvements in how you interact with the
 operator and a PostgreSQL cluster configuration.
 
-!!! Important
+:::info[Important]
     We consider information security part of this level.
+:::
 
 ### Operator deployment via declarative configuration
 
@@ -245,9 +248,10 @@ The operator enables you to apply changes to the `Cluster` resource YAML
 section of the PostgreSQL configuration. Depending on the configuration option,
 it also makes sure that all instances are properly reloaded or restarted.
 
-!!! Note Current limitation
+:::note
     Changes with `ALTER SYSTEM` aren't detected, meaning
     that the cluster state isn't enforced.
+:::
 
 ### Import of existing PostgreSQL databases
 
@@ -331,14 +335,19 @@ minutes, based on the actual database workload.
 ### Offline In-Place Major Upgrades of PostgreSQL
 
 CloudNativePG supports declarative offline in-place major upgrades when a new
-operand container image with a higher PostgreSQL major version is applied to a
-cluster. The upgrade can be triggered by updating the image tag via the
-`.spec.imageName` option or by using an image catalog to manage version
-changes. During the upgrade, all cluster pods are shut down to ensure data
-consistency. A new job is then created to validate the upgrade conditions,
-execute `pg_upgrade`, and create new directories for `PGDATA`, WAL files, and
-tablespaces if needed. Once the upgrade is complete, replicas are re-created.
-Failed upgrades can be rolled back.
+operand container image with a higher PostgreSQL major version is applied.
+This upgrade can be triggered by updating the `.spec.imageName` directly or by
+selecting a higher major version within an image catalog. The use of image
+catalogs is particularly beneficial here, as it ensures that any associated
+[extension volumes](imagevolume_extensions.md) are simultaneously updated to
+versions compatible with the new PostgreSQL major version.
+
+During the process, the operator shuts down all cluster pods to maintain data
+consistency and initiates a job to validate upgrade conditions and execute
+`pg_upgrade`. This job creates the necessary new directories for `PGDATA`, WAL
+files, and tablespaces before re-creating the replicas. This structured
+workflow provides a reliable path for major version transitions and supports
+automatic rollback cleanup when the user reverts the image after a failure.
 
 ### Display cluster availability status during upgrade
 
@@ -354,7 +363,7 @@ continuity and scalability.
 
 *Disaster recovery* is a business continuity component that requires
 that both backup and recovery of a database work correctly. While as a
-starting point, the goal is to achieve [RPO](before_you_start.md#rpo) < 5
+starting point, the goal is to achieve [RPO](before_you_start.md#postgresql-terminology) < 5
 minutes, the long-term goal is to implement RPO=0 backup solutions. *High
 availability* is the other important component of business continuity. Through
 PostgreSQL native physical replication and hot standby replicas, it allows the
@@ -421,7 +430,7 @@ Both volume snapshots and CNPG-I-based backups support:
 ### Backups from a standby
 
 The operator supports offloading base backups onto a standby without impacting
-the [RPO](before_you_start.md#rpo) of the database. This allows resources to
+the [RPO](before_you_start.md#postgresql-terminology) of the database. This allows resources to
 be preserved on the primary, in particular I/O, for standard database
 operations.
 
@@ -482,7 +491,7 @@ switchover across data centers remains necessary.)
 
 Additionally, the flexibility extends to creating delayed replica clusters
 intentionally lagging behind the primary cluster. This intentional lag aims to
-minimize the Recovery Time Objective ([RTO](before_you_start.md#rto)) in the
+minimize the Recovery Time Objective ([RTO](before_you_start.md#postgresql-terminology)) in the
 event of unintended errors, such as incorrect `DELETE` or `UPDATE` SQL operations.
 
 ### Distributed Database Topologies
@@ -543,7 +552,12 @@ The operator allows you to scale up and down the number of instances in a
 PostgreSQL cluster. New replicas are started up from the
 primary server and participate in the cluster's HA infrastructure.
 The CRD declares a "scale" subresource that allows you to use the
-`kubectl scale` command.
+`kubectl scale` command. The scale subresource also publishes the label
+selector of the managed instance pods, which lets autoscalers discover them.
+See the [Vertical Pod Autoscaler integration](resource_management.md#integration-with-the-vertical-pod-autoscaler-vpa)
+for the recommended use, and the
+[Horizontal Pod Autoscaler integration](resource_management.md#integration-with-the-horizontal-pod-autoscaler-hpa)
+for the caveats that apply to HPA.
 
 ### Maintenance window and PodDisruptionBudget for Kubernetes nodes
 
@@ -592,6 +606,10 @@ to clone the data from the primary again.
 The operator allows administrators to control and manage resource usage by
 the cluster's pods in the `resources` section of the manifest. In
 particular, you can set `requests` and `limits` values for both CPU and RAM.
+Because the `Cluster` exposes a label selector through its scale subresource,
+it can also be used as a target for the
+[Vertical Pod Autoscaler](resource_management.md#integration-with-the-vertical-pod-autoscaler-vpa)
+in recommendation-only mode, to obtain sizing suggestions for these values.
 
 ### Connection pooling with PgBouncer
 

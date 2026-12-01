@@ -20,6 +20,7 @@ SPDX-License-Identifier: Apache-2.0
 package postgres
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -33,11 +34,21 @@ import (
 	"k8s.io/utils/ptr"
 
 	apiv1 "github.com/xataio/xata-cnpg/api/v1"
+	pgconfig "github.com/xataio/xata-cnpg/pkg/postgres"
 	"github.com/xataio/xata-cnpg/pkg/versions"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
+
+func renderTestPostgresqlConfiguration(ctx context.Context, cluster *apiv1.Cluster, majorVersion int) (string, error) {
+	config, err := buildPostgresqlConfiguration(ctx, cluster, true, majorVersion, postgres.OperationType_TYPE_UNSPECIFIED)
+	if err != nil {
+		return "", err
+	}
+	file, _ := pgconfig.CreatePostgresqlConfFile(config)
+	return file, nil
+}
 
 const (
 	ldapBaseDN          = "ldapBaseDN"
@@ -179,28 +190,19 @@ var _ = Describe("Test building of the list of temporary tablespaces", func() {
 	}
 
 	It("doesn't set temp_tablespaces if there are no declared tablespaces", func(ctx SpecContext) {
-		config, _, err := createPostgresqlConfiguration(
-			ctx, &clusterWithoutTablespaces, true, defaultMajor,
-			postgres.OperationType_TYPE_UNSPECIFIED,
-		)
+		config, err := renderTestPostgresqlConfiguration(ctx, &clusterWithoutTablespaces, defaultMajor)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(config).ToNot(ContainSubstring("temp_tablespaces"))
 	})
 
 	It("doesn't set temp_tablespaces if there are no temporary tablespaces", func(ctx SpecContext) {
-		config, _, err := createPostgresqlConfiguration(
-			ctx, &clusterWithoutTemporaryTablespaces, true, defaultMajor,
-			postgres.OperationType_TYPE_UNSPECIFIED,
-		)
+		config, err := renderTestPostgresqlConfiguration(ctx, &clusterWithoutTemporaryTablespaces, defaultMajor)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(config).ToNot(ContainSubstring("temp_tablespaces"))
 	})
 
 	It("sets temp_tablespaces when there are temporary tablespaces", func(ctx SpecContext) {
-		config, _, err := createPostgresqlConfiguration(
-			ctx, &clusterWithTemporaryTablespaces, true, defaultMajor,
-			postgres.OperationType_TYPE_UNSPECIFIED,
-		)
+		config, err := renderTestPostgresqlConfiguration(ctx, &clusterWithTemporaryTablespaces, defaultMajor)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(config).To(ContainSubstring("temp_tablespaces = 'other_temporary_tablespace,temporary_tablespace'"))
 	})
@@ -259,10 +261,7 @@ var _ = Describe("recovery_min_apply_delay", func() {
 	It("do not set recovery_min_apply_delay in primary clusters", func(ctx SpecContext) {
 		Expect(primaryCluster.IsReplica()).To(BeFalse())
 
-		config, _, err := createPostgresqlConfiguration(
-			ctx, &primaryCluster, true, defaultMajor,
-			postgres.OperationType_TYPE_UNSPECIFIED,
-		)
+		config, err := renderTestPostgresqlConfiguration(ctx, &primaryCluster, defaultMajor)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(config).ToNot(ContainSubstring("recovery_min_apply_delay"))
 	})
@@ -270,10 +269,7 @@ var _ = Describe("recovery_min_apply_delay", func() {
 	It("set recovery_min_apply_delay in replica clusters when set", func(ctx SpecContext) {
 		Expect(replicaCluster.IsReplica()).To(BeTrue())
 
-		config, _, err := createPostgresqlConfiguration(
-			ctx, &replicaCluster, true, defaultMajor,
-			postgres.OperationType_TYPE_UNSPECIFIED,
-		)
+		config, err := renderTestPostgresqlConfiguration(ctx, &replicaCluster, defaultMajor)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(config).To(ContainSubstring("recovery_min_apply_delay = '3600s'"))
 	})
@@ -281,10 +277,7 @@ var _ = Describe("recovery_min_apply_delay", func() {
 	It("do not set recovery_min_apply_delay in replica clusters when not set", func(ctx SpecContext) {
 		Expect(replicaClusterWithNoDelay.IsReplica()).To(BeTrue())
 
-		config, _, err := createPostgresqlConfiguration(
-			ctx, &replicaClusterWithNoDelay, true, defaultMajor,
-			postgres.OperationType_TYPE_UNSPECIFIED,
-		)
+		config, err := renderTestPostgresqlConfiguration(ctx, &replicaClusterWithNoDelay, defaultMajor)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(config).ToNot(ContainSubstring("recovery_min_apply_delay"))
 	})

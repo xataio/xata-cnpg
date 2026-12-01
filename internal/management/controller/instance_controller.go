@@ -279,6 +279,10 @@ func (r *InstanceReconciler) Reconcile(
 		return reconcile.Result{RequeueAfter: time.Second}, nil
 	}
 
+	// The shared configuration hash doesn't verify the local output plugin setting.
+	outputPluginsReload, outputPluginsRequeue := r.instance.OutputPluginsNeedReload(ctx)
+	reloadNeeded = reloadNeeded || outputPluginsReload
+
 	restartedInplace, err := r.restartPrimaryInplaceIfRequested(ctx, cluster)
 	if err != nil {
 		return reconcile.Result{}, err
@@ -301,6 +305,9 @@ func (r *InstanceReconciler) Reconcile(
 		}
 		if err = r.instance.Reload(ctx); err != nil {
 			return reconcile.Result{}, fmt.Errorf("while reloading the instance: %w", err)
+		}
+		if outputPluginsReload {
+			r.instance.OutputPluginsReloadSent()
 		}
 		if err = r.processConfigReloadAndManageRestart(ctx, cluster); err != nil {
 			return reconcile.Result{}, fmt.Errorf("cannot apply new PostgreSQL configuration: %w", err)
@@ -384,10 +391,12 @@ func (r *InstanceReconciler) Reconcile(
 	//    state of electable synchronous_names inside the configuration.
 	//    (this is only relevant if syncReplicaElectionConstraint is enabled)
 	if requeueOnMissingPermissions || r.shouldRequeueForMissingTopology(ctx, cluster) {
-		return reconcile.Result{RequeueAfter: 30 * time.Second}, nil
+		if outputPluginsRequeue == 0 || outputPluginsRequeue > 30*time.Second {
+			outputPluginsRequeue = 30 * time.Second
+		}
 	}
 
-	return reconcile.Result{}, nil
+	return reconcile.Result{RequeueAfter: outputPluginsRequeue}, nil
 }
 
 func (r *InstanceReconciler) configureSlotReplicator(cluster *apiv1.Cluster) {

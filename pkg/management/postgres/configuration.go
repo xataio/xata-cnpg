@@ -77,12 +77,17 @@ func (instance *Instance) RefreshConfigurationFilesFromCluster(
 		return false, err
 	}
 
-	postgresConfiguration, sha256, err := createPostgresqlConfiguration(
+	config, err := buildPostgresqlConfiguration(
 		ctx, cluster, preserveUserSettings, pgMajor,
 		operationType,
 	)
 	if err != nil {
 		return false, fmt.Errorf("creating postgresql configuration: %w", err)
+	}
+	postgresConfiguration, sha256 := postgres.CreatePostgresqlConfFile(config)
+	postgresConfiguration, err = instance.configureOutputPlugins(ctx, postgresConfiguration, config)
+	if err != nil {
+		return false, err
 	}
 	postgresConfigurationChanged, err := InstallPgDataFileContent(
 		ctx,
@@ -385,15 +390,14 @@ func (instance *Instance) migratePostgresAutoConfFile(ctx context.Context) (chan
 	return true, nil
 }
 
-// createPostgresqlConfiguration creates the PostgreSQL configuration to be
-// used for this cluster and return it and its sha256 checksum
-func createPostgresqlConfiguration(
+// buildPostgresqlConfiguration builds the desired configuration before applying local compatibility rules.
+func buildPostgresqlConfiguration(
 	ctx context.Context,
 	cluster *apiv1.Cluster,
 	preserveUserSettings bool,
 	majorVersion int,
 	operationType postgresClient.OperationType_Type,
-) (string, string, error) {
+) (*postgres.PgConfiguration, error) {
 	info := postgres.ConfigurationInfo{
 		Settings:                         postgres.CnpgConfigurationSettings,
 		MajorVersion:                     majorVersion,
@@ -451,13 +455,7 @@ func createPostgresqlConfiguration(
 		info.SynchronizedStandbySlots = slots
 	}
 
-	config, err := plugin.CreatePostgresqlConfigurationWithPlugins(ctx, info, operationType)
-	if err != nil {
-		return "", "", err
-	}
-
-	file, sha := postgres.CreatePostgresqlConfFile(config)
-	return file, sha, nil
+	return plugin.CreatePostgresqlConfigurationWithPlugins(ctx, info, operationType)
 }
 
 func isSynchronizeLogicalDecodingEnabled(cluster *apiv1.Cluster) bool {

@@ -143,8 +143,8 @@ func (r *InstanceReconciler) verifyPgDataCoherenceForPrimary(ctx context.Context
 		}
 
 		// pg_rewind copies custom.conf from the new primary, which can run another minor
-		if err := r.instance.RestoreDefaultOutputPlugins(ctx); err != nil {
-			return fmt.Errorf("while restoring the output plugin default after pg_rewind: %w", err)
+		if err := r.instance.RestoreOutputPlugins(ctx); err != nil {
+			return fmt.Errorf("while restoring the local output plugin setting after pg_rewind: %w", err)
 		}
 
 		// Now I can demote myself

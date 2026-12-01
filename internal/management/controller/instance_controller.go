@@ -261,8 +261,8 @@ func (r *InstanceReconciler) Reconcile(
 		return reconcile.Result{RequeueAfter: time.Second}, nil
 	}
 
-	// A running server can miss the reload that loads the output plugin default
-	outputPluginsReload := r.instance.OutputPluginsNeedReload(ctx)
+	// The shared configuration hash doesn't verify the local output plugin setting.
+	outputPluginsReload, outputPluginsRequeue := r.instance.OutputPluginsNeedReload(ctx)
 	reloadNeeded = reloadNeeded || outputPluginsReload
 
 	restartedInplace, err := r.restartPrimaryInplaceIfRequested(ctx, cluster)
@@ -373,10 +373,12 @@ func (r *InstanceReconciler) Reconcile(
 	//    state of electable synchronous_names inside the configuration.
 	//    (this is only relevant if syncReplicaElectionConstraint is enabled)
 	if requeueOnMissingPermissions || r.shouldRequeueForMissingTopology(ctx, cluster) {
-		return reconcile.Result{RequeueAfter: 30 * time.Second}, nil
+		if outputPluginsRequeue == 0 || outputPluginsRequeue > 30*time.Second {
+			outputPluginsRequeue = 30 * time.Second
+		}
 	}
 
-	return reconcile.Result{}, nil
+	return reconcile.Result{RequeueAfter: outputPluginsRequeue}, nil
 }
 
 func (r *InstanceReconciler) configureSlotReplicator(cluster *apiv1.Cluster) {

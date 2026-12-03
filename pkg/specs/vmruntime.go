@@ -158,7 +158,7 @@ func dropBlockPVCsFromCompanions(spec *corev1.PodSpec, keepIdx int, pvcVolumes m
 // its socket dir there); everything else is read-only. /run, /tmp and /dev/shm
 // are guest-local.
 func vmVolumeArgs(c *corev1.Container, pvcVolumes map[string]bool, block bool) []string {
-	var args []string
+	args := make([]string, 0, 2*len(c.VolumeMounts))
 	mounts := c.VolumeMounts[:0:0]
 	for _, m := range c.VolumeMounts {
 		if block && pvcVolumes[m.Name] && !m.ReadOnly && vmDiskSerial.MatchString(m.Name) {
@@ -207,12 +207,13 @@ func applyVMRuntime(cluster *apiv1.Cluster, spec *corev1.PodSpec, containerName 
 		accel = "kvm"
 	}
 
-	command := []string{
+	command := make([]string, 0, 8+2*len(c.VolumeMounts))
+	command = append(command,
 		vmRunBinary, "run",
 		fmt.Sprintf("--user=%d:%d", cluster.GetPostgresUID(), cluster.GetPostgresGID()),
-		"--accel=" + accel,
-		"--work-dir=" + vmWorkDir,
-	}
+		"--accel="+accel,
+		"--work-dir="+vmWorkDir,
+	)
 
 	// Map the container's volume mounts to virtio-blk disks (block storage) or
 	// virtiofs shares.

@@ -21,6 +21,7 @@ package specs
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -49,6 +50,15 @@ const (
 	// profile denies signals inside the container on Ubuntu 25.04+ hosts
 	// (stacked "//&unconfined" labels), which kills QEMU at startup.
 	VMAppArmorAnnotationName = "xata.io/vm-apparmor"
+	// VMStorageAnnotationName set to "block" gives the guest its PVCs as
+	// virtio-blk disks: the PVCs are created with volumeMode Block and the
+	// guest mounts their filesystem itself (vmrun creates it on a blank
+	// volume). The default ("virtiofs") mounts the PVCs on the host and shares
+	// them into the guest. Only for new instances: an existing PVC keeps its
+	// volume mode, and its pod won't start with the other mode.
+	VMStorageAnnotationName = "xata.io/vm-storage"
+	// VMStorageBlock is the VMStorageAnnotationName value for block storage.
+	VMStorageBlock = "block"
 
 	// VMNetSetupContainerName is the privileged init container that prepares
 	// the pod network namespace (bridge, tap, nftables) and exits.
@@ -60,7 +70,17 @@ const (
 	vmDeviceDomain = "devices.xata.io"
 
 	vmAppArmorProfile = "qemu-in-pod"
+
+	// vmBlockFSType is the filesystem of block PVCs, the same as xatastor
+	// creates for filesystem PVCs, so a snapshot of either can be mounted.
+	vmBlockFSType = "xfs"
+	// vmBlockDeviceDir is where block PVCs appear in the runner container.
+	vmBlockDeviceDir = "/dev/xata-vm"
 )
+
+// vmDiskSerial is the virtio-blk serial vmrun accepts (and the guest finds
+// the disk by).
+var vmDiskSerial = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,20}$`)
 
 // vmRuntimeCapabilities is the minimal capability set vmrun, QEMU
 // (privilege drop, chroot) and virtiofsd (serving files as the guest user)
@@ -72,6 +92,20 @@ var vmRuntimeCapabilities = []corev1.Capability{
 // IsVMRuntimeEnabled tells whether the cluster runs its instances in VMs.
 func IsVMRuntimeEnabled(cluster *apiv1.Cluster) bool {
 	return cluster.Annotations[VMRuntimeAnnotationName] == "true"
+}
+
+// IsVMBlockStorage tells whether the cluster gives its VMs block PVCs.
+func IsVMBlockStorage(cluster *apiv1.Cluster) bool {
+	return IsVMRuntimeEnabled(cluster) && cluster.Annotations[VMStorageAnnotationName] == VMStorageBlock
+}
+
+// ApplyVMRuntimeToPVC makes a new PVC a block volume, if the cluster uses
+// block storage for its VMs.
+func ApplyVMRuntimeToPVC(cluster *apiv1.Cluster, pvc *corev1.PersistentVolumeClaim) {
+	if !IsVMBlockStorage(cluster) {
+		return
+	}
+	pvc.Spec.VolumeMode = ptr.To(corev1.PersistentVolumeBlock)
 }
 
 // ApplyVMRuntimeToJob wraps the job's container in the VM runtime, if enabled.
@@ -126,7 +160,31 @@ func applyVMRuntime(cluster *apiv1.Cluster, spec *corev1.PodSpec, containerName 
 		"--accel=" + accel,
 		"--work-dir=" + vmWorkDir,
 	}
+	block := IsVMBlockStorage(cluster)
+	if block {
+		// Only the guest can use a block PVC: drop it from the other
+		// containers (bootstrap-controller only copies the manager).
+		for i := range spec.InitContainers {
+			dropVolumeMounts(&spec.InitContainers[i], pvcVolumes)
+		}
+		for i := range spec.Containers {
+			if i != idx {
+				dropVolumeMounts(&spec.Containers[i], pvcVolumes)
+			}
+		}
+	}
+	mounts := c.VolumeMounts[:0:0]
 	for _, m := range c.VolumeMounts {
+		if block && pvcVolumes[m.Name] && !m.ReadOnly && vmDiskSerial.MatchString(m.Name) {
+			// The PVC becomes a virtio-blk disk. The device arrives already
+			// formatted: the xatastor CSI driver runs mkfs host-side (gated
+			// by the volume's source, so restores are never reformatted).
+			device := vmBlockDeviceDir + "/" + m.Name
+			c.VolumeDevices = append(c.VolumeDevices, corev1.VolumeDevice{Name: m.Name, DevicePath: device})
+			command = append(command, fmt.Sprintf("--disk=%s:%s:%s:%s", m.Name, device, m.MountPath, vmBlockFSType))
+			continue
+		}
+		mounts = append(mounts, m)
 		switch m.MountPath {
 		case "/run", "/tmp", "/dev/shm":
 			continue
@@ -140,6 +198,7 @@ func applyVMRuntime(cluster *apiv1.Cluster, spec *corev1.PodSpec, containerName 
 		}
 		command = append(command, fmt.Sprintf("--share=%s:%s:%s", m.MountPath, m.MountPath, mode))
 	}
+	c.VolumeMounts = mounts
 	command = append(command, "--")
 	c.Command = append(command, c.Command...)
 
@@ -211,4 +270,15 @@ func applyVMRuntime(cluster *apiv1.Cluster, spec *corev1.PodSpec, containerName 
 			RunAsNonRoot: ptr.To(false),
 		},
 	})
+}
+
+// dropVolumeMounts removes the container's mounts of the given volumes.
+func dropVolumeMounts(c *corev1.Container, volumes map[string]bool) {
+	mounts := c.VolumeMounts[:0:0]
+	for _, m := range c.VolumeMounts {
+		if !volumes[m.Name] {
+			mounts = append(mounts, m)
+		}
+	}
+	c.VolumeMounts = mounts
 }

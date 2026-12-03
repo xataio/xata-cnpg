@@ -146,4 +146,47 @@ var _ = Describe("VM runtime", func() {
 		}
 		Expect(count).To(Equal(1))
 	})
+
+	It("gives the guest block PVCs as virtio-blk disks with block storage", func(ctx SpecContext) {
+		cluster := newCluster(map[string]string{
+			VMRuntimeAnnotationName: "true",
+			VMStorageAnnotationName: VMStorageBlock,
+		})
+		pod, err := NewInstance(ctx, cluster, 1, true)
+		Expect(err).NotTo(HaveOccurred())
+
+		pg := container(pod.Spec, PostgresContainerName)
+		Expect(pg.Command).To(ContainElement(
+			"--disk=pgdata:/dev/xata-vm/pgdata:/var/lib/postgresql/data:xfs"))
+		Expect(pg.Command).NotTo(ContainElement(ContainSubstring("--share=/var/lib/postgresql/data")))
+		Expect(pg.Command).To(ContainElement("--share=/controller:/controller:cow"))
+		Expect(pg.VolumeDevices).To(ConsistOf(corev1.VolumeDevice{Name: "pgdata", DevicePath: "/dev/xata-vm/pgdata"}))
+		for _, c := range append(pod.Spec.InitContainers, pod.Spec.Containers...) {
+			for _, m := range c.VolumeMounts {
+				Expect(m.Name).NotTo(Equal("pgdata"), "container %s mounts the block PVC", c.Name)
+			}
+		}
+
+		cluster.Spec.Bootstrap = &apiv1.BootstrapConfiguration{InitDB: &apiv1.BootstrapInitDB{}}
+		job := CreatePrimaryJobViaInitdb(cluster, 1)
+		ApplyVMRuntimeToJob(&cluster, job)
+		Expect(job.Spec.Template.Spec.Containers[0].VolumeDevices).To(HaveLen(1))
+		Expect(job.Spec.Template.Spec.Containers[0].Command).To(ContainElement(ContainSubstring("--disk=pgdata:")))
+
+		pvc := &corev1.PersistentVolumeClaim{}
+		ApplyVMRuntimeToPVC(&cluster, pvc)
+		Expect(*pvc.Spec.VolumeMode).To(Equal(corev1.PersistentVolumeBlock))
+	})
+
+	It("keeps filesystem PVCs without block storage", func(ctx SpecContext) {
+		for _, annotations := range []map[string]string{
+			{VMRuntimeAnnotationName: "true"},
+			{VMStorageAnnotationName: VMStorageBlock},
+		} {
+			cluster := newCluster(annotations)
+			pvc := &corev1.PersistentVolumeClaim{}
+			ApplyVMRuntimeToPVC(&cluster, pvc)
+			Expect(pvc.Spec.VolumeMode).To(BeNil())
+		}
+	})
 })

@@ -125,6 +125,69 @@ func applyVMRuntimeToPod(cluster *apiv1.Cluster, pod *corev1.Pod) {
 	applyVMRuntime(cluster, &pod.Spec, PostgresContainerName)
 }
 
+// collectPVCVolumes returns the names of the pod's PVC and ephemeral volumes.
+func collectPVCVolumes(spec *corev1.PodSpec) map[string]bool {
+	pvcVolumes := map[string]bool{}
+	for _, v := range spec.Volumes {
+		if v.PersistentVolumeClaim != nil || v.Ephemeral != nil {
+			pvcVolumes[v.Name] = true
+		}
+	}
+	return pvcVolumes
+}
+
+// dropBlockPVCsFromCompanions removes the block PVC mounts from every init
+// container and from every non-guest container (the one at keepIdx keeps them):
+// only the guest can use a block PVC, and bootstrap-controller only copies the
+// manager.
+func dropBlockPVCsFromCompanions(spec *corev1.PodSpec, keepIdx int, pvcVolumes map[string]bool) {
+	for i := range spec.InitContainers {
+		dropVolumeMounts(&spec.InitContainers[i], pvcVolumes)
+	}
+	for i := range spec.Containers {
+		if i != keepIdx {
+			dropVolumeMounts(&spec.Containers[i], pvcVolumes)
+		}
+	}
+}
+
+// vmVolumeArgs maps c's volume mounts to vmrun --disk (virtio-blk, for block
+// PVCs) and --share (virtiofs) arguments, rewriting c.VolumeMounts and
+// c.VolumeDevices to match. PVCs (PGDATA, WAL, tablespaces) are read-write;
+// /controller is copy-on-write (the instance manager writes certificates and
+// its socket dir there); everything else is read-only. /run, /tmp and /dev/shm
+// are guest-local.
+func vmVolumeArgs(c *corev1.Container, pvcVolumes map[string]bool, block bool) []string {
+	var args []string
+	mounts := c.VolumeMounts[:0:0]
+	for _, m := range c.VolumeMounts {
+		if block && pvcVolumes[m.Name] && !m.ReadOnly && vmDiskSerial.MatchString(m.Name) {
+			// The PVC becomes a virtio-blk disk. The device arrives already
+			// formatted: the xatastor CSI driver runs mkfs host-side (gated
+			// by the volume's source, so restores are never reformatted).
+			device := vmBlockDeviceDir + "/" + m.Name
+			c.VolumeDevices = append(c.VolumeDevices, corev1.VolumeDevice{Name: m.Name, DevicePath: device})
+			args = append(args, fmt.Sprintf("--disk=%s:%s:%s:%s", m.Name, device, m.MountPath, vmBlockFSType))
+			continue
+		}
+		mounts = append(mounts, m)
+		switch m.MountPath {
+		case "/run", "/tmp", "/dev/shm":
+			continue
+		}
+		mode := "ro"
+		switch {
+		case m.MountPath == postgres.ScratchDataDirectory:
+			mode = "cow"
+		case pvcVolumes[m.Name] && !m.ReadOnly:
+			mode = "rw"
+		}
+		args = append(args, fmt.Sprintf("--share=%s:%s:%s", m.MountPath, m.MountPath, mode))
+	}
+	c.VolumeMounts = mounts
+	return args
+}
+
 func applyVMRuntime(cluster *apiv1.Cluster, spec *corev1.PodSpec, containerName string) {
 	idx := -1
 	for i := range spec.Containers {
@@ -144,61 +207,21 @@ func applyVMRuntime(cluster *apiv1.Cluster, spec *corev1.PodSpec, containerName 
 		accel = "kvm"
 	}
 
-	// Map the container's volume mounts to virtiofs shares. PVCs (PGDATA, WAL,
-	// tablespaces) are read-write; /controller is copy-on-write (the instance
-	// manager writes certificates and its socket dir there); everything else
-	// is read-only. /run, /tmp and /dev/shm are guest-local.
-	pvcVolumes := map[string]bool{}
-	for _, v := range spec.Volumes {
-		if v.PersistentVolumeClaim != nil || v.Ephemeral != nil {
-			pvcVolumes[v.Name] = true
-		}
-	}
 	command := []string{
 		vmRunBinary, "run",
 		fmt.Sprintf("--user=%d:%d", cluster.GetPostgresUID(), cluster.GetPostgresGID()),
 		"--accel=" + accel,
 		"--work-dir=" + vmWorkDir,
 	}
+
+	// Map the container's volume mounts to virtio-blk disks (block storage) or
+	// virtiofs shares.
+	pvcVolumes := collectPVCVolumes(spec)
 	block := IsVMBlockStorage(cluster)
 	if block {
-		// Only the guest can use a block PVC: drop it from the other
-		// containers (bootstrap-controller only copies the manager).
-		for i := range spec.InitContainers {
-			dropVolumeMounts(&spec.InitContainers[i], pvcVolumes)
-		}
-		for i := range spec.Containers {
-			if i != idx {
-				dropVolumeMounts(&spec.Containers[i], pvcVolumes)
-			}
-		}
+		dropBlockPVCsFromCompanions(spec, idx, pvcVolumes)
 	}
-	mounts := c.VolumeMounts[:0:0]
-	for _, m := range c.VolumeMounts {
-		if block && pvcVolumes[m.Name] && !m.ReadOnly && vmDiskSerial.MatchString(m.Name) {
-			// The PVC becomes a virtio-blk disk. The device arrives already
-			// formatted: the xatastor CSI driver runs mkfs host-side (gated
-			// by the volume's source, so restores are never reformatted).
-			device := vmBlockDeviceDir + "/" + m.Name
-			c.VolumeDevices = append(c.VolumeDevices, corev1.VolumeDevice{Name: m.Name, DevicePath: device})
-			command = append(command, fmt.Sprintf("--disk=%s:%s:%s:%s", m.Name, device, m.MountPath, vmBlockFSType))
-			continue
-		}
-		mounts = append(mounts, m)
-		switch m.MountPath {
-		case "/run", "/tmp", "/dev/shm":
-			continue
-		}
-		mode := "ro"
-		switch {
-		case m.MountPath == postgres.ScratchDataDirectory:
-			mode = "cow"
-		case pvcVolumes[m.Name] && !m.ReadOnly:
-			mode = "rw"
-		}
-		command = append(command, fmt.Sprintf("--share=%s:%s:%s", m.MountPath, m.MountPath, mode))
-	}
-	c.VolumeMounts = mounts
+	command = append(command, vmVolumeArgs(c, pvcVolumes, block)...)
 	command = append(command, "--")
 	c.Command = append(command, c.Command...)
 

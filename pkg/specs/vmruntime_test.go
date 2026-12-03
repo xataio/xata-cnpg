@@ -178,7 +178,7 @@ var _ = Describe("VM runtime", func() {
 		Expect(*pvc.Spec.VolumeMode).To(Equal(corev1.PersistentVolumeBlock))
 	})
 
-	It("keeps filesystem PVCs without block storage", func(ctx SpecContext) {
+	It("keeps filesystem PVCs without block storage", func(_ SpecContext) {
 		for _, annotations := range []map[string]string{
 			{VMRuntimeAnnotationName: "true"},
 			{VMStorageAnnotationName: VMStorageBlock},

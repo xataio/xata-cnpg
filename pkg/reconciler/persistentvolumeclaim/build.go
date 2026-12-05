@@ -80,6 +80,7 @@ func Build(
 	}
 
 	pvc := builder.Build()
+	specs.ApplyVMRuntimeToPVC(cluster, pvc)
 
 	if pvc.Spec.Resources.Requests.Storage().IsZero() {
 		return nil, ErrorInvalidSize

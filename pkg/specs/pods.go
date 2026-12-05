@@ -506,6 +506,8 @@ func NewInstance(
 		if pod == nil {
 			return
 		}
+		// After plugins, so the VM runtime sees the final volume mounts.
+		applyVMRuntimeToPod(&cluster, pod)
 		if podSpecMarshaled, marshalErr := json.Marshal(pod.Spec); marshalErr == nil {
 			pod.Annotations[utils.PodSpecAnnotationName] = string(podSpecMarshaled)
 		}

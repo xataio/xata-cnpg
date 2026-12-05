@@ -1220,6 +1220,7 @@ func (r *ClusterReconciler) createPrimaryInstance(
 		r.Recorder.Event(cluster, "Normal", "CreatingInstance", "Primary instance (initdb)")
 		job = specs.CreatePrimaryJobViaInitdb(*cluster, nodeSerial)
 	}
+	specs.ApplyVMRuntimeToJob(cluster, job)
 
 	if err := ctrl.SetControllerReference(cluster, job, r.Scheme); err != nil {
 		contextLogger.Error(err, "Unable to set the owner reference for instance")
@@ -1306,6 +1307,7 @@ func (r *ClusterReconciler) joinReplicaInstance(
 	contextLogger := log.FromContext(ctx)
 
 	job := specs.JoinReplicaInstance(*cluster, nodeSerial)
+	specs.ApplyVMRuntimeToJob(cluster, job)
 
 	contextLogger.Info("Creating new Job",
 		"job", job.Name,

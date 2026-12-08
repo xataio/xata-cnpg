@@ -658,6 +658,12 @@ func (cluster *Cluster) GetClientCASecretName() string {
 	return fmt.Sprintf("%v%v", cluster.Name, ClientCaSecretSuffix)
 }
 
+// GetCAKeySecretName gets the name of the operator-only secret holding
+// the key pair of the operator-managed CA
+func (cluster *Cluster) GetCAKeySecretName() string {
+	return cluster.Name + CAKeySecretSuffix
+}
+
 // GetFixedInheritedAnnotations gets the annotations that should be
 // inherited by all resources according to the cluster spec and the operator version
 func (cluster *Cluster) GetFixedInheritedAnnotations() map[string]string {
@@ -1133,7 +1139,8 @@ func (cluster *Cluster) UsesSecret(secret string) bool {
 		certificates.ClientCASecret,
 		certificates.ReplicationTLSSecret,
 		certificates.ServerCASecret,
-		certificates.ServerTLSSecret:
+		certificates.ServerTLSSecret,
+		cluster.GetCAKeySecretName():
 		return true
 	}
 

@@ -259,7 +259,7 @@ func getInvolvedSecretNames(cluster apiv1.Cluster, backupOrigin *apiv1.Backup) [
 	involvedSecretNames = append(involvedSecretNames, externalClusterSecrets(cluster)...)
 	involvedSecretNames = append(involvedSecretNames, managedRolesSecrets(cluster)...)
 
-	return cleanupResourceList(involvedSecretNames)
+	return WithoutCAKeySecret(cleanupResourceList(involvedSecretNames), cluster.Name)
 }
 
 func getInvolvedConfigMapNames(cluster apiv1.Cluster) []string {

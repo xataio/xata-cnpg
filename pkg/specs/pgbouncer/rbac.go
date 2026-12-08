@@ -55,6 +55,7 @@ func Role(pooler *apiv1.Pooler) *rbacv1.Role {
 			secretNames = append(secretNames, pooler.Status.Secrets.ClientTLS.Name)
 		}
 	}
+	secretNames = specs.WithoutCAKeySecret(secretNames, pooler.Spec.Cluster.Name)
 
 	return &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{
 		Name: pooler.Name, Namespace: pooler.Namespace,

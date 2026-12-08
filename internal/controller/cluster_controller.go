@@ -93,6 +93,7 @@ type ClusterReconciler struct {
 
 	drainTaints    []string
 	rolloutManager *rolloutManager.Manager
+	apiReader      client.Reader
 }
 
 // NewClusterReconciler creates a new ClusterReconciler initializing it
@@ -114,6 +115,7 @@ func NewClusterReconciler(
 			configuration.Current.GetInstancesRolloutDelay(),
 		),
 		drainTaints: drainTaints,
+		apiReader:   mgr.GetAPIReader(),
 	}
 }
 

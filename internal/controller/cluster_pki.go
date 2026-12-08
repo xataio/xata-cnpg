@@ -73,7 +73,7 @@ func (r *ClusterReconciler) setupPostgresPKI(ctx context.Context, cluster *apiv1
 // ensureClientCASecret ensure that the cluster CA really exist and is valid
 func (r *ClusterReconciler) ensureClientCASecret(ctx context.Context, cluster *apiv1.Cluster) (*corev1.Secret, error) {
 	if cluster.Spec.Certificates == nil || cluster.Spec.Certificates.ClientCASecret == "" {
-		return r.ensureCASecret(ctx, cluster, cluster.GetClientCASecretName())
+		return r.ensureOperatorCASecret(ctx, cluster, cluster.GetClientCASecretName())
 	}
 
 	var secret corev1.Secret
@@ -110,7 +110,7 @@ func (r *ClusterReconciler) ensureServerCASecret(ctx context.Context, cluster *a
 	// If not specified, use default amd renew/generate
 	certificates := cluster.Spec.Certificates
 	if certificates == nil || certificates.ServerCASecret == "" {
-		return r.ensureCASecret(ctx, cluster, cluster.GetServerCASecretName())
+		return r.ensureOperatorCASecret(ctx, cluster, cluster.GetServerCASecretName())
 	}
 
 	var secret corev1.Secret

@@ -25,7 +25,6 @@ import (
 	"fmt"
 	"os"
 
-	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	apiv1 "github.com/xataio/xata-cnpg/api/v1"
@@ -44,8 +43,6 @@ type Params struct {
 // Generate generates a Kubernetes secret suitable to allow certificate authentication
 // for a PostgreSQL user
 func Generate(ctx context.Context, params Params, dryRun bool, format plugin.OutputFormat) error {
-	var secret corev1.Secret
-
 	var cluster apiv1.Cluster
 	err := plugin.Client.Get(ctx,
 		client.ObjectKey{Namespace: params.Namespace, Name: params.ClusterName},
@@ -54,15 +51,12 @@ func Generate(ctx context.Context, params Params, dryRun bool, format plugin.Out
 		return err
 	}
 
-	err = plugin.Client.Get(
-		ctx,
-		client.ObjectKey{Namespace: params.Namespace, Name: cluster.GetClientCASecretName()},
-		&secret)
+	secret, err := getClientCASecret(ctx, plugin.Client, &cluster)
 	if err != nil {
 		return err
 	}
 
-	caPair, err := certs.ParseCASecret(&secret)
+	caPair, err := certs.ParseCASecret(secret)
 	if err != nil {
 		return err
 	}

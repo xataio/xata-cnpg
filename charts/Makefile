@@ -1,7 +1,9 @@
 SHELL := /bin/bash
 
 CHART_NAME := cloudnative-pg
-CHART_REGISTRY ?= oci://ghcr.io/xataio/xata-cnpg/charts
+GITHUB_REPOSITORY ?= xataio/xata-cnpg
+# OCI repository names must be lowercase. GitHub keeps the owner's case (`ClickHouse`).
+CHART_REGISTRY ?= oci://ghcr.io/$(shell echo '$(GITHUB_REPOSITORY)' | tr '[:upper:]' '[:lower:]')/charts
 
 GIT_COMMIT_FULL := $(shell git rev-parse HEAD)
 GIT_COMMIT_SHORT := g$(shell printf '%.7s' $(GIT_COMMIT_FULL))

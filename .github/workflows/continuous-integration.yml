@@ -41,7 +41,6 @@ env:
   BUILD_PLUGIN_RELEASE_ARGS: "build --skip=validate --clean --id kubectl-cnpg --timeout 60m"
   BUILD_MANAGER_RELEASE_ARGS: "build --skip=validate --clean --id manager-race"
   REPOSITORY_OWNER: "xataio"
-  REPO: ${{ github.repository }}
   REGISTRY: "ghcr.io"
   REGISTRY_USER: ${{ github.actor }}
   REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
@@ -520,6 +519,7 @@ jobs:
           echo "COMMIT_SHA=${commit_sha}" >> $GITHUB_ENV
           echo "IMAGE_TAG=g${commit_short}" >> $GITHUB_ENV
           echo "REPO_OWNER=${GITHUB_REPOSITORY_OWNER,,}" >> $GITHUB_ENV
+          echo "REPO=${GITHUB_REPOSITORY,,}" >> $GITHUB_ENV
 
           # By default the container image is being pushed to the registry
           echo "PUSH=true" >> $GITHUB_ENV

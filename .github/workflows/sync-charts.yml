@@ -83,10 +83,20 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Create infra-new token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.XATAIO_GHA_APP_ID }}
+          private-key: ${{ secrets.XATAIO_GHA_PRIVATE_KEY }}
+          owner: xataio
+          repositories: infra-new
+          permission-contents: write
+
       - name: Dispatch sync
         uses: peter-evans/repository-dispatch@28959ce8df70de7be546dd1250a005dd32156697 # v4
         with:
-          token: ${{ secrets.GIT_TOKEN }}
+          token: ${{ steps.app-token.outputs.token }}
           repository: xataio/infra-new
           event-type: sync-charts
           client-payload: ${{ steps.payload.outputs.json }}

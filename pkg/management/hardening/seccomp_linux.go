@@ -51,6 +51,9 @@ var deniedSyscalls = []string{
 	"open_by_handle_at", "name_to_handle_at", "personality",
 }
 
+// shmExec is SHM_EXEC from linux/shm.h. x/sys/unix does not define it.
+const shmExec = 0o100000
+
 // allowedSocketFamilies lists the socket families that the container needs.
 var allowedSocketFamilies = []uint64{
 	unix.AF_UNIX, unix.AF_INET, unix.AF_INET6, unix.AF_NETLINK,
@@ -69,6 +72,12 @@ func seccompPolicy(action seccomp.Action) seccomp.Policy {
 	// filter compares 64 bits. A not-equal test also matches a value with
 	// high bits set. An equal test does not, so one rule denies such a value.
 	const maxInt32Arg = 1<<32 - 1
+
+	// A denied mapping fails with EACCES, as a mapping that MDWE refuses.
+	memAction := action
+	if action == seccomp.ActionErrno {
+		memAction |= seccomp.Action(unix.EACCES)
+	}
 
 	otherFamily := make([]seccomp.Condition, len(allowedSocketFamilies))
 	for i, family := range allowedSocketFamilies {
@@ -96,6 +105,33 @@ func seccompPolicy(action seccomp.Action) seccomp.Policy {
 						{Argument: 0, Operation: seccomp.NotEqual, Value: unix.AF_UNIX},
 					}},
 				},
+			},
+			// Executable memory with written content that MDWE does not
+			// refuse. shmat maps System V shared memory without mmap. A
+			// second, writable mapping of shared anonymous memory, from
+			// mremap with an old size of 0 or from fork, can change the
+			// content of an executable one.
+			{
+				Action: memAction,
+				NamesWithCondtions: []seccomp.NameWithConditions{{
+					Name: "shmat",
+					Conditions: seccomp.ArgumentConditions{
+						{Argument: 2, Operation: seccomp.BitsSet, Value: shmExec},
+					},
+				}, {
+					Name: "mmap",
+					Conditions: seccomp.ArgumentConditions{
+						{Argument: 2, Operation: seccomp.BitsSet, Value: unix.PROT_EXEC},
+						{Argument: 3, Operation: seccomp.BitsSet, Value: unix.MAP_ANONYMOUS},
+						// MAP_SHARED and MAP_SHARED_VALIDATE, not MAP_PRIVATE.
+						{Argument: 3, Operation: seccomp.BitsSet, Value: unix.MAP_SHARED},
+					},
+				}, {
+					Name: "mremap",
+					Conditions: seccomp.ArgumentConditions{
+						{Argument: 1, Operation: seccomp.Equal, Value: 0},
+					},
+				}},
 			},
 		},
 	}

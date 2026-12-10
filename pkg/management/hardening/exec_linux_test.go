@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unsafe"
 
 	seccomp "github.com/elastic/go-seccomp-bpf"
 	"golang.org/x/sys/unix"
@@ -73,6 +74,39 @@ var probes = map[string]func() string{
 	},
 	"socket_packet": func() string { return socketResult(unix.AF_PACKET, unix.SOCK_RAW) },
 	"socket_inet":   func() string { return socketResult(unix.AF_INET, unix.SOCK_STREAM) },
+	"mmap_private_rw": func() string {
+		return mmapResult(unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
+	},
+	"mmap_shared_rx": func() string {
+		return mmapResult(unix.PROT_READ|unix.PROT_EXEC, unix.MAP_SHARED|unix.MAP_ANONYMOUS)
+	},
+	"mremap_dup": func() string {
+		mem, err := unix.Mmap(-1, 0, pageSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED|unix.MAP_ANONYMOUS)
+		if err != nil {
+			return errName(err)
+		}
+		defer func() { _ = unix.Munmap(mem) }()
+		// An old size of 0 makes a second mapping of the same pages.
+		addr, _, errno := unix.Syscall6(unix.SYS_MREMAP,
+			uintptr(unsafe.Pointer(&mem[0])), 0, pageSize, unix.MREMAP_MAYMOVE, 0, 0) //nolint:gosec // the mapping address
+		if errno != 0 {
+			return errName(errno)
+		}
+		_, _, _ = unix.Syscall(unix.SYS_MUNMAP, addr, pageSize, 0)
+		return "ok"
+	},
+	"shmat_x": func() string {
+		id, err := unix.SysvShmGet(unix.IPC_PRIVATE, pageSize, unix.IPC_CREAT|0o700)
+		if err != nil {
+			return "unavailable"
+		}
+		defer func() { _, _ = unix.SysvShmCtl(id, unix.IPC_RMID, nil) }()
+		mem, err := unix.SysvShmAttach(id, 0, unix.SHM_RDONLY|shmExec)
+		if err == nil {
+			_ = unix.SysvShmDetach(mem)
+		}
+		return errName(err)
+	},
 }
 
 const pageSize = 4096
@@ -217,6 +251,10 @@ func TestExecMDWE(t *testing.T) {
 // seccompProbes are the probes that the seccomp policy denies.
 var seccompProbes = []string{"memfd_create", "socket_packet"}
 
+// memProbes are the probes of shared executable memory, which the seccomp
+// policy denies with EACCES.
+var memProbes = []string{"mmap_shared_rx", "mremap_dup", "shmat_x"}
+
 // runSeccompHelper runs the probes with a seccomp feature. It skips the test
 // when the kernel or the sandbox does not permit a seccomp filter.
 func runSeccompHelper(t *testing.T, feature Feature) map[string]string {
@@ -233,6 +271,14 @@ func TestExecSeccomp(t *testing.T) {
 	for _, name := range seccompProbes {
 		want[name] = "EPERM"
 	}
+	want["mmap_private_rw"] = "ok"
+	for _, name := range memProbes {
+		want[name] = "EACCES"
+	}
+	if results["shmat_x"] == "unavailable" {
+		t.Log("System V shared memory is not available")
+		delete(want, "shmat_x")
+	}
 	expect(t, results, want)
 }
 
@@ -241,7 +287,7 @@ func TestExecSeccompLog(t *testing.T) {
 	results := runSeccompHelper(t, SeccompLog)
 	baseline := runHelper(t, nil, "")
 	want := map[string]string{"no_new_privs": "1", "socket_inet": "ok"}
-	for _, name := range seccompProbes {
+	for _, name := range append(seccompProbes, memProbes...) {
 		want[name] = baseline[name]
 	}
 	expect(t, results, want)

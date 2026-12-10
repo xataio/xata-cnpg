@@ -72,6 +72,11 @@ func TestSeccompPolicy(t *testing.T) {
 	const (
 		allow     = seccomp.ActionAllow
 		deny      = seccomp.ActionErrno | seccomp.Action(unix.EPERM)
+		denyMem   = seccomp.ActionErrno | seccomp.Action(unix.EACCES)
+		rx        = unix.PROT_READ | unix.PROT_EXEC
+		rw        = unix.PROT_READ | unix.PROT_WRITE
+		anon      = unix.MAP_ANONYMOUS
+		noFD      = ^uint64(0)
 		highBits  = 1 << 32
 		mptcpHigh = highBits | unix.IPPROTO_MPTCP
 	)
@@ -103,6 +108,19 @@ func TestSeccompPolicy(t *testing.T) {
 		{"unix socketpair", unix.SYS_SOCKETPAIR, []uint64{unix.AF_UNIX, unix.SOCK_STREAM, 0}, allow},
 		{"tipc socketpair", unix.SYS_SOCKETPAIR, []uint64{unix.AF_TIPC, unix.SOCK_STREAM, 0}, deny},
 		{"socketpair with high bits", unix.SYS_SOCKETPAIR, []uint64{highBits | unix.AF_UNIX, unix.SOCK_STREAM, 0}, deny},
+		{"file, executable", unix.SYS_MMAP, []uint64{0, 4096, rx, unix.MAP_PRIVATE, 3, 0}, allow},
+		{"private anonymous, executable", unix.SYS_MMAP, []uint64{0, 4096, rx, unix.MAP_PRIVATE | anon, noFD, 0}, allow},
+		{"shared anonymous, executable", unix.SYS_MMAP, []uint64{0, 4096, rx, unix.MAP_SHARED | anon, noFD, 0}, denyMem},
+		{
+			"shared validate anon, executable", unix.SYS_MMAP,
+			[]uint64{0, 4096, rx, unix.MAP_SHARED_VALIDATE | anon, noFD, 0},
+			denyMem,
+		},
+		{"shared anonymous, writable", unix.SYS_MMAP, []uint64{0, 4096, rw, unix.MAP_SHARED | anon, noFD, 0}, allow},
+		{"shmat", unix.SYS_SHMAT, []uint64{1, 0, 0}, allow},
+		{"shmat, executable", unix.SYS_SHMAT, []uint64{1, 0, unix.SHM_RDONLY | shmExec}, denyMem},
+		{"mremap, duplicate", unix.SYS_MREMAP, []uint64{0x1000, 0, 4096, unix.MREMAP_MAYMOVE}, denyMem},
+		{"mremap, grow", unix.SYS_MREMAP, []uint64{0x1000, 4096, 8192, unix.MREMAP_MAYMOVE}, allow},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

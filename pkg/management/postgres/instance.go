@@ -49,6 +49,7 @@ import (
 	"k8s.io/client-go/util/retry"
 
 	apiv1 "github.com/xataio/xata-cnpg/api/v1"
+	"github.com/xataio/xata-cnpg/pkg/management/hardening"
 	"github.com/xataio/xata-cnpg/pkg/management/postgres/logpipe"
 	"github.com/xataio/xata-cnpg/pkg/management/postgres/pool"
 	postgresutils "github.com/xataio/xata-cnpg/pkg/management/postgres/utils"
@@ -145,6 +146,10 @@ type Instance struct {
 
 	// The environment variables that will be used to start the instance
 	Env []string
+
+	// HardeningFeatures are the kernel restrictions of the postgres process
+	// and of its descendants
+	HardeningFeatures hardening.Features
 
 	// Command line options to pass to the postgres process, see the
 	// '-c' option of pg_ctl for an useful example
@@ -749,9 +754,9 @@ func (instance *Instance) Run() (*execlog.StreamingCmd, error) {
 		return nil, fmt.Errorf("while creating socket directory: %w", err)
 	}
 
-	options := []string{
+	options := append([]string{
 		"-D", instance.PgData,
-	}
+	}, instance.HardeningFeatures.PostgresOptions()...)
 
 	// We need to make sure that the permissions are the right ones
 	// in some systems they may be messed up even if we fix them before
@@ -762,6 +767,14 @@ func (instance *Instance) Run() (*execlog.StreamingCmd, error) {
 	postgresCmd := exec.Command(GetPostgresExecutableName(), options...) // #nosec
 	postgresCmd.Env = instance.buildPostgresEnv()
 	compatibility.AddInstanceRunCommands(postgresCmd)
+	// A manager that is not dumpable cannot set the filter for its children.
+	coredumpFilter := ""
+	if instance.Cluster != nil {
+		coredumpFilter = instance.Cluster.GetCoredumpFilter()
+	}
+	if fs := hardening.WrapCommand(postgresCmd, instance.HardeningFeatures, coredumpFilter); len(fs) > 0 {
+		log.Info("Starting PostgreSQL with instance hardening", "features", fs.String())
+	}
 
 	streamingCmd, err := execlog.RunStreamingNoWait(postgresCmd, GetPostgresExecutableName())
 	if err != nil {

@@ -115,7 +115,7 @@ sed -i -e "s@\(release-[0-9.]\+\|main\)/releases/cnpg-[0-9.]\+\(-rc.*\)\?.yaml@$
 sed -i -e "s@1\.[0-9]\+\.[0-9]\+\(-[a-z0-9]\+\)\?@${release_version}@g" docs/src/kubectl-plugin.md
 
 CONFIG_TMP_DIR=$(mktemp -d)
-cp -r config/* "${CONFIG_TMP_DIR}"
+cp -R config/* "${CONFIG_TMP_DIR}"
 (
     cd "${CONFIG_TMP_DIR}/manager"
     "${KUSTOMIZE}" edit set image controller="ghcr.io/xataio/xata-cnpg/cloudnative-pg:${release_version}"

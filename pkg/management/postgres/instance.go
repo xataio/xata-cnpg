@@ -767,7 +767,12 @@ func (instance *Instance) Run() (*execlog.StreamingCmd, error) {
 	postgresCmd := exec.Command(GetPostgresExecutableName(), options...) // #nosec
 	postgresCmd.Env = instance.buildPostgresEnv()
 	compatibility.AddInstanceRunCommands(postgresCmd)
-	if fs := hardening.WrapCommand(postgresCmd, instance.HardeningFeatures); len(fs) > 0 {
+	// A manager that is not dumpable cannot set the filter for its children.
+	coredumpFilter := ""
+	if instance.Cluster != nil {
+		coredumpFilter = instance.Cluster.GetCoredumpFilter()
+	}
+	if fs := hardening.WrapCommand(postgresCmd, instance.HardeningFeatures, coredumpFilter); len(fs) > 0 {
 		log.Info("Starting PostgreSQL with instance hardening", "features", fs.String())
 	}
 

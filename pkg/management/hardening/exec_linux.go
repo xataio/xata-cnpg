@@ -32,7 +32,10 @@ import (
 // path. argv is the complete argument list of the program, with argv[0].
 // Exec returns only on failure. A feature that cannot be applied is an
 // error: the caller must not start the program without it.
-func Exec(features Features, path string, argv []string) error {
+//
+// A coredumpFilter that is not empty is written to
+// /proc/self/coredump_filter first.
+func Exec(features Features, coredumpFilter, path string, argv []string) error {
 	if len(argv) == 0 {
 		return errors.New("missing argument list")
 	}
@@ -42,6 +45,14 @@ func Exec(features Features, path string, argv []string) error {
 	// the thread can hold some of the restrictions and must not return to
 	// the scheduler.
 	runtime.LockOSThread()
+
+	// The filter survives execve.
+	if coredumpFilter != "" {
+		//nolint:gosec // the kernel owns the file
+		if err := os.WriteFile("/proc/self/coredump_filter", []byte(coredumpFilter), 0o600); err != nil {
+			return err
+		}
+	}
 
 	for _, f := range features {
 		if err := apply(f); err != nil {

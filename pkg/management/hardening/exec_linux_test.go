@@ -38,11 +38,19 @@ import (
 const (
 	helperEnv         = "HARDENING_TEST_HELPER"
 	helperFeaturesEnv = "HARDENING_TEST_FEATURES"
+	helperFilterEnv   = "HARDENING_TEST_COREDUMP_FILTER"
 )
 
 // probes are the checks that the restricted helper process runs.
 var probes = map[string]func() string{
 	"no_new_privs": func() string { return prctlInt(unix.PR_GET_NO_NEW_PRIVS) },
+	"coredump_filter": func() string {
+		data, err := os.ReadFile("/proc/self/coredump_filter")
+		if err != nil {
+			return errName(err)
+		}
+		return strings.TrimSpace(string(data))
+	},
 }
 
 func TestHelperProcess(*testing.T) {
@@ -51,25 +59,31 @@ func TestHelperProcess(*testing.T) {
 		features, err := Parse(os.Getenv(helperFeaturesEnv))
 		if err == nil {
 			_ = os.Setenv(helperEnv, "probe")
-			err = Exec(features, "/proc/self/exe", []string{os.Args[0], "-test.run=^TestHelperProcess$"})
+			err = Exec(features, os.Getenv(helperFilterEnv), "/proc/self/exe",
+				[]string{os.Args[0], "-test.run=^TestHelperProcess$"})
 		}
 		fmt.Printf("exec=%s %v\n", errName(err), err)
 	case "probe":
 		for name, probe := range probes {
 			fmt.Printf("%s=%s\n", name, probe())
 		}
+	case "manager":
+		err := ProtectManager(Features{NoDumpable})
+		fmt.Printf("protect=%s\ndumpable=%s\nmanager_dumpable=%t\n",
+			errName(err), prctlInt(unix.PR_GET_DUMPABLE), ManagerDumpable())
 	default:
 		return
 	}
 	os.Exit(0)
 }
 
-// runHelper runs the probes in a process that Exec started with the
-// features, and returns their results. It skips the test when Exec fails
-// with an errno in skipOn.
-func runHelper(t *testing.T, features Features, skipOn ...string) map[string]string {
+// runHelper runs the probes in a process that Exec started with the features
+// and the core dump filter, and returns their results. It skips the test
+// when Exec fails with an errno in skipOn.
+func runHelper(t *testing.T, features Features, filter string, skipOn ...string) map[string]string {
 	t.Helper()
-	results := startHelper(t, helperEnv+"=exec", helperFeaturesEnv+"="+features.String())
+	results := startHelper(t,
+		helperEnv+"=exec", helperFeaturesEnv+"="+features.String(), helperFilterEnv+"="+filter)
 	if execErr, failed := results["exec"]; failed {
 		for _, skip := range skipOn {
 			if strings.HasPrefix(execErr, skip+" ") {
@@ -133,5 +147,15 @@ func expect(t *testing.T, results, want map[string]string) {
 }
 
 func TestExecWithoutFeatures(t *testing.T) {
-	expect(t, runHelper(t, nil), map[string]string{"no_new_privs": "0"})
+	expect(t, runHelper(t, nil, ""), map[string]string{"no_new_privs": "0"})
+}
+
+func TestExecCoredumpFilter(t *testing.T) {
+	expect(t, runHelper(t, nil, "0x31"), map[string]string{"coredump_filter": "00000031"})
+}
+
+func TestProtectManager(t *testing.T) {
+	expect(t, startHelper(t, helperEnv+"=manager"), map[string]string{
+		"protect": "ok", "dumpable": "0", "manager_dumpable": "false",
+	})
 }

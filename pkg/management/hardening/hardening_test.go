@@ -52,7 +52,7 @@ func TestParse(t *testing.T) {
 
 func TestWrapCommandWithoutFeatures(t *testing.T) {
 	cmd := exec.Command("/usr/bin/postgres", "-D", "/pgdata")
-	if got := WrapCommand(cmd, nil); got != nil {
+	if got := WrapCommand(cmd, nil, "0x31"); got != nil {
 		t.Errorf("got %q, want none", got)
 	}
 	if cmd.Path != "/usr/bin/postgres" || !slices.Equal(cmd.Args, []string{"/usr/bin/postgres", "-D", "/pgdata"}) {

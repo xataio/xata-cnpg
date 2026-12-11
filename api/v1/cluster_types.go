@@ -51,6 +51,10 @@ const (
 	// the generated CA for the client certificates
 	ClientCaSecretSuffix = "-ca"
 
+	// CAKeySecretSuffix is the suffix appended to the secret holding the
+	// key pair of the operator-managed CA
+	CAKeySecretSuffix = "-ca-key" // #nosec
+
 	// ServerSecretSuffix is the suffix appended to the secret containing
 	// the generated server secret for PostgreSQL
 	ServerSecretSuffix = "-server"

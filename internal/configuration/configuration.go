@@ -175,6 +175,10 @@ type Data struct {
 
 	// DrainTaints is a list of taints the operator will watch and treat as Unschedule
 	DrainTaints []string `json:"drainTaints" env:"DRAIN_TAINTS"`
+
+	// SeparateCAKey stores the operator-managed CA key pair in the
+	// <cluster>-ca-key secret, leaving only ca.crt in <cluster>-ca
+	SeparateCAKey bool `json:"separateCAKey" env:"SEPARATE_CA_KEY"`
 }
 
 // Current is the configuration used by the operator

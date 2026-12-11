@@ -274,10 +274,7 @@ func (r *ClusterReconciler) reconcilePoolerSecrets(ctx context.Context, cluster 
 	}
 
 	if len(cluster.Status.PoolerIntegrations.PgBouncerIntegration.Secrets) > 0 {
-		var clientCaSecret corev1.Secret
-
-		err := r.Get(ctx, client.ObjectKey{Namespace: cluster.GetNamespace(), Name: cluster.GetClientCASecretName()},
-			&clientCaSecret)
+		clientCaSecret, err := r.getClientCASigningSecret(ctx, cluster)
 		if err != nil {
 			return err
 		}
@@ -292,7 +289,7 @@ func (r *ClusterReconciler) reconcilePoolerSecrets(ctx context.Context, cluster 
 				cluster,
 				replicationSecretName,
 				apiv1.PGBouncerPoolerUserName,
-				&clientCaSecret,
+				clientCaSecret,
 				certs.CertTypeClient,
 				nil,
 				map[string]string{utils.WatchedLabelName: "true"})
